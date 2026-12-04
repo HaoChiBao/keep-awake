@@ -1,0 +1,532 @@
+{
+  "schemaVersion": 1,
+  "direction": "daybreak",
+  "recommended": true,
+  "canvas": {
+    "w": 88,
+    "h": 52,
+    "note": "Layered-window client size in DIP. The 12 DIP margin around the pill holds the shadow."
+  },
+  "placement": {
+    "pillInsetRightDIP": 16,
+    "pillInsetBottomDIP": 12,
+    "canvasRightPastWorkDIP": 4,
+    "note": "origin_x = work.right - (canvas.w - canvasRightPastWorkDIP); origin_y = work.bottom - canvas.h. Pill right = work.right - pillInsetRightDIP. Read the canvas size from this file; do not hardcode 88x52."
+  },
+  "pill": {
+    "height": 28,
+    "widthCompact": 28,
+    "widthExpanded": 64,
+    "rightEdge": 76,
+    "top": 12,
+    "radius": 14,
+    "scaleOrigin": {
+      "x": 62,
+      "y": 26,
+      "note": "Right-hand disc center. Expansion grows to the LEFT; the scale origin (and the sunrise) stay put."
+    },
+    "note": "Capsule. Right edge is fixed so the sunrise never moves; expansion grows to the LEFT. Width = widthCompact + (widthExpanded-widthCompact)*expand."
+  },
+  "mark": {
+    "type": "sunrise",
+    "sunrise": {
+      "discCenter": {
+        "x": 62,
+        "y": 26,
+        "note": "Center of the 28x28 round part (right end of the Daybreak capsule)."
+      },
+      "sunCenter": {
+        "dx": 0,
+        "dy": 4,
+        "note": "Relative to discCenter. Sits on the horizon line."
+      },
+      "dome": {
+        "pathData": "M-4 0 A4 4 0 0 1 4 0 Z",
+        "radius": 4,
+        "fill": "accent",
+        "note": "Relative to sun center. Semicircle r=4."
+      },
+      "domeClipRect": {
+        "x": -12,
+        "y": -16,
+        "w": 24,
+        "h": 16,
+        "note": "Relative to sun center. D2D: PushAxisAlignedClip so the dome rises from behind the horizon."
+      },
+      "horizon": {
+        "x": -7,
+        "y": 0,
+        "w": 14,
+        "h": 2,
+        "radius": 1,
+        "fill": "accent",
+        "note": "Relative to sun center. Rounded rect; its top edge is the dome base."
+      },
+      "rays": [
+        {
+          "angleDeg": -90,
+          "r0": 7,
+          "r1": 10
+        },
+        {
+          "angleDeg": -45,
+          "r0": 7,
+          "r1": 10
+        },
+        {
+          "angleDeg": -135,
+          "r0": 7,
+          "r1": 10
+        }
+      ],
+      "rayStroke": {
+        "width": 2,
+        "cap": "round",
+        "color": "accent",
+        "note": "Lines from sunCenter + (r0+rayOffset)*dir to sunCenter + (r1+rayOffset)*dir. Screen coords, -90 is up."
+      }
+    },
+    "dot": {
+      "offsetX": 14,
+      "centerY": 26,
+      "radius": 4,
+      "scaleValue": "markScale",
+      "fill": "accent",
+      "note": "Dot center is (pill.left + offsetX, centerY). Radius is multiplied by markScale."
+    }
+  },
+  "progress": {
+    "type": "ring",
+    "ring": {
+      "center": "discCenter",
+      "radius": 11,
+      "stroke": 2,
+      "cap": "round",
+      "startAngleDeg": -90,
+      "direction": "clockwise",
+      "progressValue": "progress",
+      "alphaValue": "progressAlpha",
+      "note": "Centered on mark.sunrise.discCenter. Arc = progress * 360deg from 12 o'clock clockwise. Track is the full circle at theme.track * progressAlpha. At progress >= 0.9995 draw a full circle."
+    },
+    "bar": {
+      "height": 2,
+      "align": "bottom",
+      "clipToPill": true,
+      "progressValue": "progress",
+      "alphaValue": "progressAlpha",
+      "note": "Bar sits on the bottom edge of the pill, width = pill.width * progress, clipped to the capsule. Fill = accent/warn. Opacity = progressAlpha."
+    }
+  },
+  "label": {
+    "font": "Segoe UI Variable Text",
+    "weight": 600,
+    "sizeDIP": 12,
+    "tabularFigures": true,
+    "color": "text",
+    "opacityValue": "labelOpacity",
+    "align": "center",
+    "xFromPillLeft": null,
+    "centerInLeftOfMark": true,
+    "centerY": 26,
+    "formats": {
+      "idle": null,
+      "minutes": "{n}m",
+      "underOne": "<1m",
+      "hoursMinutes": null
+    },
+    "note": "Visible only in the last 5 minutes (labelOpacity is animated by the warn timeline). Centered in [pill.left, rightEdge-widthCompact]. Never seconds."
+  },
+  "themes": {
+    "dark": {
+      "appliesWhen": "AppsUseLightTheme == 0",
+      "surface": "rgba(32,32,32,0.88)",
+      "hairline": "rgba(255,255,255,0.12)",
+      "hairlineWidthPx": 1,
+      "text": "rgba(255,255,255,0.96)",
+      "accent": "#FFC24B",
+      "warn": "#FF8A63",
+      "track": "rgba(255,255,255,0.20)",
+      "shadow": [
+        {
+          "dy": 1,
+          "stdDev": 1,
+          "color": "rgba(0,0,0,0.30)"
+        },
+        {
+          "dy": 3,
+          "stdDev": 4,
+          "color": "rgba(0,0,0,0.28)"
+        }
+      ]
+    },
+    "light": {
+      "appliesWhen": "AppsUseLightTheme == 1",
+      "surface": "rgba(252,252,252,0.94)",
+      "hairline": "rgba(0,0,0,0.16)",
+      "hairlineWidthPx": 1,
+      "text": "rgba(26,26,26,0.96)",
+      "accent": "#BA6D00",
+      "warn": "#C2410C",
+      "track": "rgba(0,0,0,0.14)",
+      "shadow": [
+        {
+          "dy": 1,
+          "stdDev": 1,
+          "color": "rgba(0,0,0,0.22)"
+        },
+        {
+          "dy": 3,
+          "stdDev": 4,
+          "color": "rgba(0,0,0,0.18)"
+        }
+      ]
+    }
+  },
+  "values": {
+    "keys": [
+      "pillOpacity",
+      "pillScale",
+      "expand",
+      "accentMix",
+      "labelOpacity",
+      "progress",
+      "progressAlpha",
+      "sunDy",
+      "horizonScaleX",
+      "raysOpacity",
+      "rayOffset",
+      "markScale"
+    ],
+    "note": "Animated scalars. 'hidden' is off (window hidden after the off timeline). 'idle' is on, no timer, settled. Unused keys for a direction still exist so the value struct is identical; leave them at the idle defaults and simply don't animate them.",
+    "hidden": {
+      "pillOpacity": 0,
+      "pillScale": 0.94,
+      "expand": 0,
+      "accentMix": 0,
+      "labelOpacity": 0,
+      "progress": 0,
+      "progressAlpha": 0,
+      "sunDy": 6,
+      "horizonScaleX": 0.5,
+      "raysOpacity": 0,
+      "rayOffset": -1.5,
+      "markScale": 1
+    },
+    "idle": {
+      "pillOpacity": 1,
+      "pillScale": 1,
+      "expand": 0,
+      "accentMix": 0,
+      "labelOpacity": 0,
+      "progress": 0,
+      "progressAlpha": 0,
+      "sunDy": 0,
+      "horizonScaleX": 1,
+      "raysOpacity": 1,
+      "rayOffset": 0,
+      "markScale": 1
+    },
+    "ranges": "pillScale and markScale are multipliers about pill.scaleOrigin (markScale also multiplies the dot radius). horizonScaleX is about the sun center's x. sunDy is DIP, positive = down (behind the horizon). accentMix 0=accent 1=warn, lerp in sRGB. progress = remaining/total."
+  },
+  "timelines": {
+    "on": {
+      "durationMs": 400,
+      "trigger": "hotkey/tray On",
+      "note": "Sun rises from behind the horizon. Reduced motion: pillOpacity 0->1 over 150 ms and snap the rest.",
+      "tracks": [
+        {
+          "value": "pillOpacity",
+          "from": 0,
+          "to": 1,
+          "delayMs": 0,
+          "durationMs": 200,
+          "ease": [
+            0.23,
+            1,
+            0.32,
+            1
+          ]
+        },
+        {
+          "value": "pillScale",
+          "from": 0.94,
+          "to": 1,
+          "delayMs": 0,
+          "durationMs": 300,
+          "ease": [
+            0.23,
+            1,
+            0.32,
+            1
+          ]
+        },
+        {
+          "value": "horizonScaleX",
+          "from": 0.5,
+          "to": 1,
+          "delayMs": 0,
+          "durationMs": 260,
+          "ease": [
+            0.23,
+            1,
+            0.32,
+            1
+          ]
+        },
+        {
+          "value": "sunDy",
+          "from": 6,
+          "to": 0,
+          "delayMs": 60,
+          "durationMs": 340,
+          "ease": [
+            0.23,
+            1,
+            0.32,
+            1
+          ]
+        },
+        {
+          "value": "raysOpacity",
+          "from": 0,
+          "to": 1,
+          "delayMs": 220,
+          "durationMs": 180,
+          "ease": [
+            0.23,
+            1,
+            0.32,
+            1
+          ]
+        },
+        {
+          "value": "rayOffset",
+          "from": -1.5,
+          "to": 0,
+          "delayMs": 220,
+          "durationMs": 180,
+          "ease": [
+            0.23,
+            1,
+            0.32,
+            1
+          ]
+        }
+      ]
+    },
+    "off": {
+      "durationMs": 220,
+      "trigger": "hotkey/tray Off, timer end",
+      "note": "Exit retraces the entrance (sun sets), faster. Reduced motion: pillOpacity 1->0 over 100 ms.",
+      "tracks": [
+        {
+          "value": "raysOpacity",
+          "from": "current",
+          "to": 0,
+          "delayMs": 0,
+          "durationMs": 90,
+          "ease": [
+            0.23,
+            1,
+            0.32,
+            1
+          ]
+        },
+        {
+          "value": "sunDy",
+          "from": "current",
+          "to": 6,
+          "delayMs": 0,
+          "durationMs": 160,
+          "ease": [
+            0.23,
+            1,
+            0.32,
+            1
+          ]
+        },
+        {
+          "value": "labelOpacity",
+          "from": "current",
+          "to": 0,
+          "delayMs": 0,
+          "durationMs": 90,
+          "ease": [
+            0.23,
+            1,
+            0.32,
+            1
+          ]
+        },
+        {
+          "value": "pillOpacity",
+          "from": "current",
+          "to": 0,
+          "delayMs": 40,
+          "durationMs": 180,
+          "ease": [
+            0.23,
+            1,
+            0.32,
+            1
+          ]
+        },
+        {
+          "value": "pillScale",
+          "from": "current",
+          "to": 0.97,
+          "delayMs": 0,
+          "durationMs": 220,
+          "ease": [
+            0.23,
+            1,
+            0.32,
+            1
+          ]
+        }
+      ]
+    },
+    "timerStart": {
+      "durationMs": 360,
+      "trigger": "timer selected while on (30m/1h/2h)",
+      "note": "Ring draws on. progress goes to the current remaining fraction (1.0 at the start of a fresh timer).",
+      "tracks": [
+        {
+          "value": "progressAlpha",
+          "from": "current",
+          "to": 1,
+          "delayMs": 0,
+          "durationMs": 200,
+          "ease": [
+            0.23,
+            1,
+            0.32,
+            1
+          ]
+        },
+        {
+          "value": "progress",
+          "from": 0,
+          "to": 1,
+          "delayMs": 0,
+          "durationMs": 360,
+          "ease": [
+            0.23,
+            1,
+            0.32,
+            1
+          ]
+        }
+      ]
+    },
+    "timerTick": {
+      "durationMs": 240,
+      "trigger": "once per minute while a timer runs",
+      "note": "to = remaining/total. Snapping with no tween is acceptable.",
+      "tracks": [
+        {
+          "value": "progress",
+          "from": "current",
+          "to": "remaining/total",
+          "delayMs": 0,
+          "durationMs": 240,
+          "ease": [
+            0.23,
+            1,
+            0.32,
+            1
+          ]
+        }
+      ]
+    },
+    "timerCancel": {
+      "durationMs": 200,
+      "trigger": "timer cleared / 'Until off' chosen",
+      "note": "Ring drains out.",
+      "tracks": [
+        {
+          "value": "progress",
+          "from": "current",
+          "to": 0,
+          "delayMs": 0,
+          "durationMs": 200,
+          "ease": [
+            0.23,
+            1,
+            0.32,
+            1
+          ]
+        },
+        {
+          "value": "progressAlpha",
+          "from": "current",
+          "to": 0,
+          "delayMs": 0,
+          "durationMs": 200,
+          "ease": [
+            0.23,
+            1,
+            0.32,
+            1
+          ]
+        }
+      ]
+    },
+    "warn": {
+      "durationMs": 440,
+      "trigger": "remaining <= 300 s",
+      "note": "Once, when the 5-minute mark is crossed. Pill grows left to show the minute count. Label text updates on each minute tick with no animation.",
+      "tracks": [
+        {
+          "value": "accentMix",
+          "from": 0,
+          "to": 1,
+          "delayMs": 0,
+          "durationMs": 400,
+          "ease": [
+            0.23,
+            1,
+            0.32,
+            1
+          ]
+        },
+        {
+          "value": "expand",
+          "from": 0,
+          "to": 1,
+          "delayMs": 0,
+          "durationMs": 320,
+          "ease": [
+            0.23,
+            1,
+            0.32,
+            1
+          ]
+        },
+        {
+          "value": "labelOpacity",
+          "from": 0,
+          "to": 1,
+          "delayMs": 120,
+          "durationMs": 200,
+          "ease": [
+            0.23,
+            1,
+            0.32,
+            1
+          ]
+        }
+      ]
+    }
+  },
+  "motion": {
+    "renderFps": 60,
+    "easeDefault": [
+      0.23,
+      1,
+      0.32,
+      1
+    ],
+    "note": "Drive with QueryPerformanceCounter, not frame counting. 60 Hz gives ~25 frames for a 400 ms On and ~14 for a 220 ms Off. Kill the timer when t >= durationMs after drawing the final frame."
+  }
+}
