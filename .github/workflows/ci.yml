@@ -1,0 +1,29 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Test
+        run: cargo test
+      - name: Release
+        run: cargo build --release
+      - name: Exe size
+        shell: pwsh
+        run: (Get-Item target/release/stim-awake.exe).Length
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stim-awake
+          path: target/release/stim-awake.exe
+          if-no-files-found: error
