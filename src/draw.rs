@@ -26,8 +26,8 @@ use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteFontCollection, IDWriteTextFormat,
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_FEATURE, DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT,
-    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE,
+    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_LEADING,
+    DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
@@ -699,6 +699,34 @@ fn paint_expand_content(
         return Ok(());
     }
     let content = panel.content * values.pill_opacity.max(panel.ghost);
+    if !frame.high_contrast {
+        let track = panel::track_rect();
+        let track_color = if frame.light {
+            Color {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.045,
+            }
+        } else {
+            Color {
+                r: 1.0,
+                g: 1.0,
+                b: 1.0,
+                a: 0.06,
+            }
+        };
+        fill_round(
+            target,
+            snap(track.x, scale),
+            snap(track.y, scale),
+            snap(track.x + track.w, scale),
+            snap(track.y + track.h, scale),
+            snap(track.r, scale),
+            track_color,
+            content,
+        )?;
+    }
     for (index, control) in panel::timers().into_iter().enumerate() {
         let item = panel::item_rect(index as u32);
         let mut fill = Color {
@@ -708,7 +736,13 @@ fn paint_expand_content(
             a: 0.0,
         };
         if frame.selected == control {
-            fill = accent;
+            fill = if frame.high_contrast {
+                accent
+            } else if frame.light {
+                Color::from_bytes(186, 109, 0, 0.12)
+            } else {
+                Color::from_bytes(255, 194, 75, 0.18)
+            };
         } else if frame.hot == control {
             fill = if frame.light {
                 Color {
@@ -749,17 +783,26 @@ fn paint_expand_content(
             frame.hc_highlight_text
         } else if frame.selected == control {
             if frame.light {
-                Color::from_bytes(255, 255, 255, 1.0)
+                Color::from_bytes(138, 80, 0, 1.0)
             } else {
-                Color::from_bytes(0, 0, 0, 1.0)
+                Color::from_bytes(255, 194, 75, 1.0)
             }
-        } else {
+        } else if frame.high_contrast {
             text
+        } else if frame.light {
+            Color::from_bytes(26, 26, 26, 0.78)
+        } else {
+            Color::from_bytes(255, 255, 255, 0.78)
         };
         let brush = solid_brush(target, ink, content)?;
         let press = if frame.pressed == control { 0.96 } else { 1.0 };
         let mid_x = snap(item.x + item.w * 0.5, scale);
         let mid_y = snap(item.y + item.h * 0.5, scale);
+        let (size, mid_y) = if control == Control::Inf {
+            (15.0, mid_y + 0.5 * scale)
+        } else {
+            (12.0, mid_y)
+        };
         unsafe {
             target.SetTransform(&mul(
                 scale_about(mid_x, mid_y, press),
@@ -771,7 +814,7 @@ fn paint_expand_content(
             ));
         }
         place_text(
-            target, write, label, 12.0, 600, scale, mid_x, mid_y, &brush, false,
+            target, write, label, size, 600, scale, mid_x, mid_y, &brush, false,
         )?;
         unsafe {
             target.SetTransform(&scale_about(
@@ -870,7 +913,8 @@ fn paint_expand_content(
     let primary_size = if frame.primary == "∞" { 15.0 } else { 13.0 };
     let primary_color = if frame.warn_text { warn } else { text };
     let primary = solid_brush(target, primary_color, content)?;
-    let secondary = solid_brush(target, text, content * 0.72)?;
+    let secondary_color = Color { a: 0.62, ..text };
+    let secondary = solid_brush(target, secondary_color, content)?;
     let primary_w = measure_layout(write, &frame.primary, primary_size, 600, scale);
     let secondary_w = measure_layout(write, &frame.secondary, 12.0, 400, scale);
     let right = snap(panel::footer_x(), scale);
@@ -1010,13 +1054,11 @@ fn place_text(
     leading: bool,
 ) -> Result<()> {
     let format = text_format(write, "Segoe UI Variable Text", weight, size_dip * scale)?;
+    // Leading and near: the layout box is 400 DIP wide, so center/center alignment
+    // would park the glyphs in the middle of that box instead of on (x, y).
     unsafe {
-        format.SetTextAlignment(if leading {
-            DWRITE_TEXT_ALIGNMENT_LEADING
-        } else {
-            DWRITE_TEXT_ALIGNMENT_CENTER
-        })?;
-        format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+        format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
+        format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)?;
     }
     let chars = wide(text);
     let body = &chars[..chars.len().saturating_sub(1)];
@@ -1154,13 +1196,10 @@ fn draw_label(
     } else {
         snap(pill_left + geometry.label.x_from_pill_left, scale)
     };
+    let _ = geometry.label.align_center;
     unsafe {
-        if geometry.label.align_center {
-            format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
-        } else {
-            format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
-        }
-        format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+        format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
+        format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)?;
         target.DrawTextLayout(
             point(x, y),
             &layout,
