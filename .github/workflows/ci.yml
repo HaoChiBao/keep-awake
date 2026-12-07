@@ -34,7 +34,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - name: Render overlay PNGs
-        run: cargo test --release snapshot_pngs -- --ignored
+        run: cargo test --release snapshot_pngs -- --ignored --nocapture
       - uses: actions/upload-artifact@v4
         with:
           name: overlay-png

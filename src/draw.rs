@@ -24,10 +24,12 @@ use windows::Win32::Graphics::Direct2D::{
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteFontCollection, IDWriteTextFormat,
-    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_FEATURE, DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
-    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT,
-    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_LEADING,
-    DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE,
+    IDWriteTextFormat3, IDWriteTextLayout, IDWriteTextLayout4, DWRITE_FACTORY_TYPE_SHARED,
+    DWRITE_FONT_AXIS_TAG_WEIGHT, DWRITE_FONT_AXIS_VALUE, DWRITE_FONT_FEATURE,
+    DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+    DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_METRICS,
+    DWRITE_TEXT_RANGE,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
@@ -127,6 +129,7 @@ impl Renderer {
         }) else {
             return size_dip * 0.6 * text.chars().count() as f32;
         };
+        pin_weight_layout(&layout, weight, body.len() as u32);
         if let Ok(typo) = unsafe { self.write.CreateTypography() } {
             unsafe {
                 let _ = typo.AddFontFeature(DWRITE_FONT_FEATURE {
@@ -1063,6 +1066,7 @@ fn place_text(
     let chars = wide(text);
     let body = &chars[..chars.len().saturating_sub(1)];
     let layout = unsafe { write.CreateTextLayout(body, &format, 400.0 * scale, 40.0 * scale)? };
+    pin_weight_layout(&layout, weight, body.len() as u32);
     tabular(write, &layout, body.len() as u32);
     let mut metrics = DWRITE_TEXT_METRICS::default();
     unsafe { layout.GetMetrics(&mut metrics)? };
@@ -1103,6 +1107,7 @@ fn measure_layout(
     else {
         return 0.0;
     };
+    pin_weight_layout(&layout, weight, body.len() as u32);
     tabular(write, &layout, body.len() as u32);
     let mut metrics = DWRITE_TEXT_METRICS::default();
     if unsafe { layout.GetMetrics(&mut metrics) }.is_err() {
@@ -1175,6 +1180,7 @@ fn draw_label(
     let body = &chars[..chars.len().saturating_sub(1)];
     let len = body.len() as u32;
     let layout = unsafe { write.CreateTextLayout(body, &format, 400.0 * scale, 40.0 * scale)? };
+    pin_weight_layout(&layout, geometry.label.weight, len);
     if geometry.label.tabular {
         if let Ok(typo) = unsafe { write.CreateTypography() } {
             unsafe {
@@ -1301,10 +1307,13 @@ fn draw_ring(
         return Ok(());
     }
     let sun = &geometry.sunrise;
-    let cx = snap(sun.disc_x, scale);
-    let cy = snap(sun.disc_y, scale);
-    let radius = snap(geometry.ring.radius, scale);
-    let width = snap(geometry.ring.stroke, scale).max(1.0);
+    let cx = sun.disc_x * scale;
+    let cy = sun.disc_y * scale;
+    // Radius 11 and stroke 2 are the centerline and width. At 1.5x the centerline
+    // is 16.5 px; rounding that to 17 pushes the outer edge 1 px toward the cap.
+    // The ring sits 2 DIP inside the 28 DIP mark (outer radius 12 DIP).
+    let radius = geometry.ring.radius * scale;
+    let width = (geometry.ring.stroke * scale).max(1.0);
     let alpha = opacity * values.progress_alpha;
     let track_brush = solid_brush(target, track, alpha)?;
     let arc = brush_alpha(target, brush, alpha)?;
@@ -1453,15 +1462,20 @@ fn shadow_bitmap(
     }
     let mut image = vec![0u8; w * h * 4];
     for shadow in &theme.shadows {
+        // Daybreak stdDev is the gaussian sigma (D2D shadow StandardDeviation),
+        // not a blur radius. Scale dy and sigma by dsf once. A half-pixel dy
+        // stays fractional: rounding 1.5 and 4.5 up to 2 and 5 drops the 150%
+        // shadow a third of a DIP too far.
         let blurred = blur(&mask, w, h, shadow.std_dev * scale);
-        let dy = (shadow.dy * scale).round() as i32;
+        let dy = shadow.dy * scale;
         for y in 0..h {
-            let sy = y as i32 - dy;
-            if sy < 0 || sy >= h as i32 {
-                continue;
-            }
+            let sy = y as f32 - dy;
+            let y0 = sy.floor() as i32;
+            let frac = sy - y0 as f32;
             for x in 0..w {
-                let a = blurred[sy as usize * w + x] * shadow.color.a;
+                let a0 = shadow_sample(&blurred, w, h, x, y0);
+                let a1 = shadow_sample(&blurred, w, h, x, y0 + 1);
+                let a = (a0 * (1.0 - frac) + a1 * frac) * shadow.color.a;
                 if a <= 0.0 {
                     continue;
                 }
@@ -1490,6 +1504,14 @@ fn shadow_bitmap(
         )?
     };
     Ok(Some(bitmap))
+}
+
+fn shadow_sample(blurred: &[f32], w: usize, h: usize, x: usize, y: i32) -> f32 {
+    if y < 0 || y >= h as i32 {
+        0.0
+    } else {
+        blurred[y as usize * w + x]
+    }
 }
 
 fn blend_premul(pixel: &mut [u8], color: Color, alpha: f32) {
@@ -1628,38 +1650,114 @@ fn text_format(
 ) -> Result<IDWriteTextFormat> {
     let name = wide(family);
     let locale = wide("en-us");
-    let weight = if weight >= 600 {
-        DWRITE_FONT_WEIGHT(600)
+    let face = if weight >= 600 {
+        DWRITE_FONT_WEIGHT_SEMI_BOLD
     } else {
         DWRITE_FONT_WEIGHT_NORMAL
     };
-    match unsafe {
+    let format = match unsafe {
         write.CreateTextFormat(
             windows::core::PCWSTR(name.as_ptr()),
             None::<&IDWriteFontCollection>,
-            weight,
+            face,
             DWRITE_FONT_STYLE_NORMAL,
             DWRITE_FONT_STRETCH_NORMAL,
             size.max(1.0),
             windows::core::PCWSTR(locale.as_ptr()),
         )
     } {
-        Ok(format) => Ok(format),
+        Ok(format) => format,
         Err(_) => {
             let fallback = wide("Segoe UI");
             unsafe {
                 write.CreateTextFormat(
                     windows::core::PCWSTR(fallback.as_ptr()),
                     None::<&IDWriteFontCollection>,
-                    weight,
+                    face,
                     DWRITE_FONT_STYLE_NORMAL,
                     DWRITE_FONT_STRETCH_NORMAL,
                     size.max(1.0),
                     windows::core::PCWSTR(locale.as_ptr()),
-                )
+                )?
             }
         }
+    };
+    // Segoe UI Variable ignores CreateTextFormat's weight unless the wght axis
+    // is set. Without it, 12/600 draws as regular and the pill measures short.
+    pin_weight_format(&format, weight);
+    Ok(format)
+}
+
+fn axes_with_weight(current: &[DWRITE_FONT_AXIS_VALUE], weight: f32) -> Vec<DWRITE_FONT_AXIS_VALUE> {
+    let mut axes = current.to_vec();
+    if let Some(axis) = axes
+        .iter_mut()
+        .find(|axis| axis.axisTag == DWRITE_FONT_AXIS_TAG_WEIGHT)
+    {
+        axis.value = weight;
+    } else {
+        axes.push(DWRITE_FONT_AXIS_VALUE {
+            axisTag: DWRITE_FONT_AXIS_TAG_WEIGHT,
+            value: weight,
+        });
     }
+    axes
+}
+
+fn pin_weight_format(format: &IDWriteTextFormat, weight: i32) {
+    let Ok(format) = format.cast::<IDWriteTextFormat3>() else {
+        return;
+    };
+    let weight = weight as f32;
+    let count = unsafe { format.GetFontAxisValueCount() } as usize;
+    let axes = if count == 0 {
+        axes_with_weight(&[], weight)
+    } else {
+        let mut current = vec![
+            DWRITE_FONT_AXIS_VALUE {
+                axisTag: DWRITE_FONT_AXIS_TAG_WEIGHT,
+                value: weight,
+            };
+            count
+        ];
+        if unsafe { format.GetFontAxisValues(&mut current) }.is_err() {
+            return;
+        }
+        axes_with_weight(&current, weight)
+    };
+    let _ = unsafe { format.SetFontAxisValues(&axes) };
+}
+
+fn pin_weight_layout(layout: &IDWriteTextLayout, weight: i32, len: u32) {
+    let Ok(layout) = layout.cast::<IDWriteTextLayout4>() else {
+        return;
+    };
+    let weight = weight as f32;
+    let count = unsafe { layout.GetFontAxisValueCount(0) } as usize;
+    let axes = if count == 0 {
+        axes_with_weight(&[], weight)
+    } else {
+        let mut current = vec![
+            DWRITE_FONT_AXIS_VALUE {
+                axisTag: DWRITE_FONT_AXIS_TAG_WEIGHT,
+                value: weight,
+            };
+            count
+        ];
+        if unsafe { layout.GetFontAxisValues(0, &mut current, None) }.is_err() {
+            return;
+        }
+        axes_with_weight(&current, weight)
+    };
+    let _ = unsafe {
+        layout.SetFontAxisValues(
+            &axes,
+            DWRITE_TEXT_RANGE {
+                startPosition: 0,
+                length: len,
+            },
+        )
+    };
 }
 
 fn brush_alpha(
@@ -1785,6 +1883,18 @@ mod snapshot {
         let dir =
             std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/overlay-snapshots");
         std::fs::create_dir_all(&dir).expect("snapshot dir");
+        let clock = crate::app::format_user_time(&windows::Win32::Foundation::SYSTEMTIME {
+            wHour: 16,
+            wMinute: 31,
+            ..windows::Win32::Foundation::SYSTEMTIME::default()
+        });
+        let secondary = format!("left · ends {clock}");
+        println!("footer clock 16:31 via GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT, TIME_NOSECONDS) = {clock:?}");
+        let label_dip = renderer.text_dip("24m", 12.0, 600, 96.0);
+        println!(
+            "hover label 24m size=12 weight=600 tabular=1 text_dip={label_dip:.2} pill_w={:.2}",
+            panel::pill_width(label_dip)
+        );
         let scales = [(96.0_f32, "100"), (144.0, "150")];
         let themes = [(false, "dark"), (true, "light")];
         for (dpi, scale_name) in scales {
@@ -1797,6 +1907,21 @@ mod snapshot {
                     dpi,
                     light,
                     Panel::default(),
+                    &secondary,
+                );
+                let hover = Panel {
+                    reveal: 1.0,
+                    label: 1.0,
+                    pill_label: 1.0,
+                    ..Panel::default()
+                };
+                let text_dip = renderer.text_dip("24m", 12.0, 600, dpi);
+                let pill_w = panel::pill_width(text_dip);
+                let room = panel::label_room(panel::pill_rect(1.0, pill_w), text_dip);
+                let shown = hover.label * hover.pill_label * room;
+                println!(
+                    "hover-{theme}-{scale_name} text_dip={text_dip:.2} pill={pill_w:.1}x28 label={:.3} pill_label={:.3} hover_tint={:.3} room={room:.3} shown={shown:.3}",
+                    hover.label, hover.pill_label, hover.hover
                 );
                 render_png(
                     &mut renderer,
@@ -1805,12 +1930,8 @@ mod snapshot {
                     &format!("hover-{theme}-{scale_name}"),
                     dpi,
                     light,
-                    Panel {
-                        reveal: 1.0,
-                        label: 1.0,
-                        pill_label: 1.0,
-                        ..Panel::default()
-                    },
+                    hover,
+                    &secondary,
                 );
                 render_png(
                     &mut renderer,
@@ -1828,6 +1949,7 @@ mod snapshot {
                         pill_label: 0.0,
                         ..Panel::default()
                     },
+                    &secondary,
                 );
             }
         }
@@ -1838,8 +1960,24 @@ mod snapshot {
             ..Panel::default()
         };
         let timeline = panel::expand(&origin, false);
-        for t in [0.0_f32, 30.0, 60.0, 90.0, 120.0, 150.0, 180.0] {
+        let text_dip = renderer.text_dip("24m", 12.0, 600, 96.0);
+        let pill_w = panel::pill_width(text_dip);
+        let expect = [
+            (0.0_f32, 71.0, 28.0, 0.0, 1.0),
+            (30.0, 178.0, 54.0, 0.0, 0.03),
+            (60.0, 226.0, 67.0, 0.78, 0.0),
+            (90.0, 242.0, 71.0, 0.97, 0.0),
+            (120.0, 247.0, 72.0, 1.0, 0.0),
+            (150.0, 248.0, 72.0, 1.0, 0.0),
+            (180.0, 248.0, 72.0, 1.0, 0.0),
+        ];
+        for (t, ew, eh, ec, el) in expect {
             let panel = panel::sample(&origin, &timeline.tracks, t);
+            let shape = panel::container(panel.reveal, pill_w, panel.open_w, panel.open_h);
+            println!(
+                "expand t={t:.0}ms container={:.2}x{:.2} @({:.2},{:.2}) content={:.4} pill_label={:.4} label={:.4} expected~{ew:.0}x{eh:.0} content~{ec:.2} pill_label~{el:.2} pill_w={pill_w:.2}",
+                shape.w, shape.h, shape.x, shape.y, panel.content, panel.pill_label, panel.label
+            );
             render_png(
                 &mut renderer,
                 &geometry,
@@ -1848,6 +1986,7 @@ mod snapshot {
                 96.0,
                 false,
                 panel,
+                &secondary,
             );
         }
     }
@@ -1860,6 +1999,7 @@ mod snapshot {
         dpi: f32,
         light: bool,
         panel: Panel,
+        secondary: &str,
     ) {
         let scale = dpi / 96.0;
         let label = "24m";
@@ -1905,7 +2045,7 @@ mod snapshot {
             panel,
             text_dip,
             primary: "24m".to_string(),
-            secondary: "left · ends 3:00".to_string(),
+            secondary: secondary.to_string(),
             warn_text: false,
             selected: Control::M60,
             hot: Control::None,

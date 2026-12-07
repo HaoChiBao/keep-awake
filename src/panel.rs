@@ -300,12 +300,14 @@ pub fn hit_control(x: f32, y: f32) -> Control {
 }
 
 pub fn label_room(pill: Rect, text_dip: f32) -> f32 {
-    let room = pill.w - pill.h;
-    let need = text_dip + GAP + 3.0;
-    if room < need {
+    // expand-draw.js: fade across (gap.iconText - capClear). A settled pill is
+    // sized so `extra` is at least that span, and the label is then fully on.
+    let cap_clear = 3.0;
+    let extra = (pill.w - pill.h) - (text_dip + GAP + cap_clear);
+    if extra <= 0.0 {
         0.0
     } else {
-        ((room - need) / 8.0).clamp(0.0, 1.0)
+        (extra / (GAP - cap_clear)).clamp(0.0, 1.0)
     }
 }
 
@@ -688,6 +690,58 @@ mod tests {
             let grown = container(next.reveal, 71.0, next.open_w, next.open_h).w;
             assert!(grown > width + 0.25, "t={t} grew {width} -> {grown}");
             width = grown;
+        }
+    }
+
+    #[test]
+    fn settled_pill_label_is_fully_revealed() {
+        let text = 26.1;
+        let pill = pill_rect(1.0, pill_width(text));
+        assert!((pill.w - 71.0).abs() < 0.01);
+        assert_eq!(label_room(pill, text), 1.0);
+        let tight = pill_rect(0.2, pill.w);
+        assert_eq!(label_room(tight, text), 0.0);
+    }
+
+    #[test]
+    fn expand_ease_matches_the_30ms_sizes() {
+        let origin = Panel {
+            reveal: 1.0,
+            label: 1.0,
+            pill_label: 1.0,
+            ..Panel::default()
+        };
+        let timeline = expand(&origin, false);
+        // Rounded targets from cubic-bezier(0.23, 1, 0.32, 1) over 180 ms,
+        // starting at the 71x28 pill. The continuous rect is checked underneath.
+        let expect = [
+            (30.0, 177.59, 54.50, 0.0, 0.034),
+            (60.0, 226.21, 66.58, 0.775, 0.0),
+            (90.0, 241.98, 70.50, 0.966, 0.0),
+            (120.0, 246.72, 71.68, 0.997, 0.0),
+            (150.0, 247.88, 71.97, 1.0, 0.0),
+            (180.0, 248.00, 72.00, 1.0, 0.0),
+        ];
+        for (t, width, height, content, pill_label) in expect {
+            let frame = sample(&origin, &timeline.tracks, t);
+            let shape = container(frame.reveal, 71.0, frame.open_w, frame.open_h);
+            assert!(
+                (shape.w - width).abs() < 0.08 && (shape.h - height).abs() < 0.08,
+                "t={t} size {:.2}x{:.2}, expected {width}x{height}",
+                shape.w,
+                shape.h
+            );
+            assert!(
+                (frame.content - content).abs() < 0.01,
+                "t={t} content {} expected {content}",
+                frame.content
+            );
+            assert!(
+                (frame.pill_label - pill_label).abs() < 0.01,
+                "t={t} pill_label {} expected {pill_label}",
+                frame.pill_label
+            );
+            assert!((frame.label - 1.0).abs() < 0.001);
         }
     }
 }

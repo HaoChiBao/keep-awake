@@ -1180,11 +1180,20 @@ fn clock_after(ms: u64) -> String {
         if SystemTimeToTzSpecificLocalTime(None, &utc, &mut local).is_err() {
             return String::new();
         }
-        let mut buf = [0u16; 32];
+        format_user_time(&local)
+    }
+}
+
+/// User-locale clock with no seconds. `LOCALE_NAME_USER_DEFAULT` is NULL, so a
+/// null locale is that call. The format string stays null so the locale's own
+/// short-time pattern supplies the AM/PM marker.
+pub(crate) fn format_user_time(local: &SYSTEMTIME) -> String {
+    let mut buf = [0u16; 32];
+    unsafe {
         let n = GetTimeFormatEx(
             PCWSTR::null(),
             TIME_NOSECONDS,
-            Some(std::ptr::from_ref(&local)),
+            Some(std::ptr::from_ref(local)),
             PCWSTR::null(),
             Some(&mut buf),
         );
