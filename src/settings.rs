@@ -14,28 +14,25 @@ pub enum Mode {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DurationChoice {
+    M15,
     M30,
     M60,
-    M120,
-    Custom,
 }
 
 impl DurationChoice {
     pub fn from_minutes(minutes: u32) -> Self {
         match minutes {
+            15 => Self::M15,
             30 => Self::M30,
-            60 => Self::M60,
-            120 => Self::M120,
-            _ => Self::Custom,
+            _ => Self::M60,
         }
     }
 
-    pub fn minutes(self, custom: u32) -> u32 {
+    pub fn minutes(self) -> u32 {
         match self {
+            Self::M15 => 15,
             Self::M30 => 30,
             Self::M60 => 60,
-            Self::M120 => 120,
-            Self::Custom => custom,
         }
     }
 }
@@ -45,7 +42,6 @@ pub struct Settings {
     pub setup_completed: bool,
     pub mode: Mode,
     pub timer_minutes: u32,
-    pub custom_minutes: u32,
 }
 
 impl Default for Settings {
@@ -54,17 +50,11 @@ impl Default for Settings {
             setup_completed: false,
             mode: Mode::Timer,
             timer_minutes: 60,
-            custom_minutes: 45,
         }
     }
 }
 
-pub fn settings_from_raw(
-    setup: Option<u32>,
-    mode: Option<u32>,
-    timer: Option<u32>,
-    custom: Option<u32>,
-) -> Settings {
+pub fn settings_from_raw(setup: Option<u32>, mode: Option<u32>, timer: Option<u32>) -> Settings {
     Settings {
         setup_completed: setup == Some(1),
         mode: if mode == Some(1) {
@@ -72,73 +62,29 @@ pub fn settings_from_raw(
         } else {
             Mode::Timer
         },
-        timer_minutes: clamp_minutes(timer).unwrap_or(60),
-        custom_minutes: clamp_minutes(custom).unwrap_or(45),
+        timer_minutes: round_preset(timer),
     }
 }
 
-fn clamp_minutes(value: Option<u32>) -> Option<u32> {
-    value.filter(|n| (1..=1440).contains(n))
-}
-
-/// Whole minutes. Empty, 0, and anything outside 1..=1440 is invalid.
-pub fn parse_minutes(text: &str) -> Option<u32> {
-    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    let n: u32 = text.parse().ok()?;
-    if (1..=1440).contains(&n) {
-        Some(n)
+/// Largest preset at or under a stored minute count. Missing or out of range stays at 1 hour.
+pub fn round_preset(value: Option<u32>) -> u32 {
+    let Some(n) = value.filter(|n| (1..=1440).contains(n)) else {
+        return 60;
+    };
+    if n >= 60 {
+        60
+    } else if n >= 30 {
+        30
     } else {
-        None
+        15
     }
 }
 
-pub fn digits_only(text: &str) -> String {
-    text.chars()
-        .filter(|ch| ch.is_ascii_digit())
-        .take(4)
-        .collect()
-}
-
-pub fn normalize_minutes(text: &str) -> String {
-    let digits = digits_only(text);
-    let trimmed = digits.trim_start_matches('0');
-    if trimmed.is_empty() {
-        if digits.is_empty() {
-            String::new()
-        } else {
-            "0".to_string()
-        }
-    } else {
-        trimmed.to_string()
-    }
-}
-
-pub fn resolved_custom(text: &str, previous: u32) -> u32 {
-    parse_minutes(&normalize_minutes(text)).unwrap_or(previous)
-}
-
-/// `None` under 60. Otherwise `1 h` or `1 h 30 min`.
-pub fn custom_helper(minutes: u32) -> Option<String> {
-    if minutes < 60 {
-        return None;
-    }
-    let hours = minutes / 60;
-    let mins = minutes % 60;
-    if mins == 0 {
-        Some(format!("{hours} h"))
-    } else {
-        Some(format!("{hours} h {mins} min"))
-    }
-}
-
-pub fn preset_caption(choice: DurationChoice) -> Option<&'static str> {
+pub fn preset_caption(choice: DurationChoice) -> &'static str {
     match choice {
-        DurationChoice::M30 => Some("Turns off after 30 minutes."),
-        DurationChoice::M60 => Some("Turns off after 1 hour."),
-        DurationChoice::M120 => Some("Turns off after 2 hours."),
-        DurationChoice::Custom => None,
+        DurationChoice::M15 => "Turns off after 15 minutes.",
+        DurationChoice::M30 => "Turns off after 30 minutes.",
+        DurationChoice::M60 => "Turns off after 1 hour.",
     }
 }
 
@@ -182,14 +128,6 @@ pub fn tooltip(awake: bool, remaining_ms: Option<u64>) -> String {
     }
 }
 
-pub fn custom_menu_label(settings: &Settings) -> String {
-    if settings.mode == Mode::Timer && !matches!(settings.timer_minutes, 30 | 60 | 120) {
-        format!("Custom ({} min)…", settings.timer_minutes)
-    } else {
-        "Custom…".to_string()
-    }
-}
-
 fn remaining_phrase(remaining_ms: u64) -> String {
     let sec = remaining_ms as f32 / 1000.0;
     if sec < 60.0 {
@@ -222,14 +160,27 @@ pub fn load() -> Settings {
     let Some(key) = open(KEY, false) else {
         return Settings::default();
     };
+    let raw_timer = dword(&key, "TimerMinutes");
     let settings = settings_from_raw(
         dword(&key, "SetupCompleted"),
         dword(&key, "DefaultMode"),
-        dword(&key, "TimerMinutes"),
-        dword(&key, "CustomMinutes"),
+        raw_timer,
     );
+    if raw_timer.is_some_and(|raw| raw != settings.timer_minutes) {
+        let _ = write_dword(&key, "TimerMinutes", settings.timer_minutes);
+    }
     close(key);
     settings
+}
+
+#[cfg(windows)]
+pub fn mark_setup_completed() -> bool {
+    let Some(key) = open(KEY, true) else {
+        return false;
+    };
+    let ok = write_dword(&key, "SetupCompleted", 1);
+    close(key);
+    ok
 }
 
 #[cfg(windows)]
@@ -243,8 +194,7 @@ pub fn save(settings: &Settings) -> bool {
             "DefaultMode",
             u32::from(settings.mode == Mode::Always),
         )
-        && write_dword(&key, "TimerMinutes", settings.timer_minutes)
-        && write_dword(&key, "CustomMinutes", settings.custom_minutes);
+        && write_dword(&key, "TimerMinutes", settings.timer_minutes);
     close(key);
     ok
 }
@@ -461,52 +411,30 @@ fn delete_value(key: &windows::Win32::System::Registry::HKEY, name: &str) -> boo
 #[cfg(test)]
 mod tests {
     use super::{
-        custom_helper, custom_menu_label, digits_only, menu_status, ms_until_next_mark,
-        normalize_minutes, parse_minutes, resolved_custom, run_needs_rewrite, settings_from_raw,
-        tooltip, DurationChoice, Mode, Settings,
+        menu_status, ms_until_next_mark, round_preset, run_needs_rewrite, settings_from_raw,
+        tooltip, DurationChoice, Mode,
     };
 
     #[test]
     fn absent_registry_is_the_one_hour_default() {
-        let settings = settings_from_raw(None, None, None, None);
+        let settings = settings_from_raw(None, None, None);
         assert!(!settings.setup_completed);
         assert_eq!(settings.mode, Mode::Timer);
         assert_eq!(settings.timer_minutes, 60);
-        assert_eq!(settings.custom_minutes, 45);
     }
 
     #[test]
-    fn out_of_range_dwords_fall_back() {
-        let settings = settings_from_raw(Some(1), Some(9), Some(0), Some(99_999));
-        assert!(settings.setup_completed);
-        assert_eq!(settings.mode, Mode::Timer);
-        assert_eq!(settings.timer_minutes, 60);
-        assert_eq!(settings.custom_minutes, 45);
-        let always = settings_from_raw(Some(0), Some(1), Some(95), Some(95));
-        assert_eq!(always.mode, Mode::Always);
-        assert_eq!(always.timer_minutes, 95);
-        assert_eq!(DurationChoice::from_minutes(95), DurationChoice::Custom);
-    }
-
-    #[test]
-    fn custom_minutes_rules() {
-        assert_eq!(parse_minutes("45"), Some(45));
-        assert_eq!(parse_minutes("1"), Some(1));
-        assert_eq!(parse_minutes("1440"), Some(1440));
-        assert_eq!(parse_minutes("0"), None);
-        assert_eq!(parse_minutes("1441"), None);
-        assert_eq!(parse_minutes(""), None);
-        assert_eq!(parse_minutes("045"), Some(45));
-        assert_eq!(normalize_minutes("045"), "45");
-        assert_eq!(parse_minutes(&normalize_minutes("045")), Some(45));
-        assert_eq!(digits_only("a1b2"), "12");
-        assert_eq!(digits_only("123456"), "1234");
-        assert_eq!(resolved_custom("0", 45), 45);
-        assert_eq!(custom_helper(45), None);
-        assert_eq!(custom_helper(60).as_deref(), Some("1 h"));
-        assert_eq!(custom_helper(90).as_deref(), Some("1 h 30 min"));
-        assert_eq!(custom_helper(120).as_deref(), Some("2 h"));
-        assert_eq!(custom_helper(1440).as_deref(), Some("24 h"));
+    fn saved_minutes_round_down_to_a_preset() {
+        assert_eq!(round_preset(Some(120)), 60);
+        assert_eq!(round_preset(Some(95)), 60);
+        assert_eq!(round_preset(Some(45)), 30);
+        assert_eq!(round_preset(Some(15)), 15);
+        assert_eq!(round_preset(Some(10)), 15);
+        assert_eq!(round_preset(Some(0)), 60);
+        assert_eq!(round_preset(None), 60);
+        assert_eq!(settings_from_raw(Some(1), Some(1), Some(45)).timer_minutes, 30);
+        assert_eq!(DurationChoice::from_minutes(60), DurationChoice::M60);
+        assert_eq!(DurationChoice::M15.minutes(), 15);
     }
 
     #[test]
@@ -525,12 +453,6 @@ mod tests {
         );
         assert_eq!(tooltip(false, None), "Stim · off");
         assert_eq!(tooltip(true, Some(42 * 60_000)), "Stim · on, 42 min left");
-        let custom = Settings {
-            mode: Mode::Timer,
-            timer_minutes: 95,
-            ..Settings::default()
-        };
-        assert_eq!(custom_menu_label(&custom), "Custom (95 min)…");
     }
 
     #[test]

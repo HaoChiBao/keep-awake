@@ -23,11 +23,10 @@ use crate::settings::{DurationChoice, Mode};
 use crate::text::wide;
 
 pub const CMD_TOGGLE: u32 = 1;
-pub const CMD_30: u32 = 10;
-pub const CMD_60: u32 = 11;
-pub const CMD_120: u32 = 12;
-pub const CMD_CUSTOM: u32 = 13;
-pub const CMD_ALWAYS: u32 = 14;
+pub const CMD_15: u32 = 10;
+pub const CMD_30: u32 = 11;
+pub const CMD_60: u32 = 12;
+pub const CMD_UNTIL: u32 = 14;
 pub const CMD_STARTUP: u32 = 20;
 pub const CMD_SETTINGS: u32 = 21;
 pub const CMD_QUIT: u32 = 22;
@@ -44,7 +43,6 @@ pub struct MenuModel<'a> {
     pub hotkey: &'a str,
     pub mode: Mode,
     pub minutes: u32,
-    pub custom_label: &'a str,
     pub startup: bool,
     pub setup_open: bool,
 }
@@ -103,6 +101,16 @@ impl Tray {
         }
         self.icon = HICON::default();
         let _ = data;
+    }
+
+    pub fn abandon(&mut self) {
+        if !self.icon.0.is_null() {
+            unsafe {
+                DestroyIcon(self.icon).ok();
+            }
+        }
+        self.icon = HICON::default();
+        self.hwnd = HWND::default();
     }
 
     fn version(&self) {
@@ -189,24 +197,22 @@ fn build(model: &MenuModel<'_>) -> windows::core::Result<HMENU> {
     append(&menu, MF_STRING | MF_DEFAULT, CMD_TOGGLE, &toggle)?;
     append(&menu, MF_SEPARATOR, 0, "")?;
     let sub = unsafe { CreatePopupMenu()? };
+    append(&sub, MF_STRING, CMD_15, "15 minutes")?;
     append(&sub, MF_STRING, CMD_30, "30 minutes")?;
     append(&sub, MF_STRING, CMD_60, "1 hour")?;
-    append(&sub, MF_STRING, CMD_120, "2 hours")?;
-    append(&sub, MF_STRING, CMD_CUSTOM, model.custom_label)?;
     append(&sub, MF_SEPARATOR, 0, "")?;
-    append(&sub, MF_STRING, CMD_ALWAYS, "Always on")?;
+    append(&sub, MF_STRING, CMD_UNTIL, "Until off")?;
     let checked = if model.mode == Mode::Always {
-        CMD_ALWAYS
+        CMD_UNTIL
     } else {
         match DurationChoice::from_minutes(model.minutes) {
+            DurationChoice::M15 => CMD_15,
             DurationChoice::M30 => CMD_30,
             DurationChoice::M60 => CMD_60,
-            DurationChoice::M120 => CMD_120,
-            DurationChoice::Custom => CMD_CUSTOM,
         }
     };
     unsafe {
-        let _ = CheckMenuRadioItem(sub, CMD_30, CMD_ALWAYS, checked, MF_BYCOMMAND.0);
+        let _ = CheckMenuRadioItem(sub, CMD_15, CMD_UNTIL, checked, MF_BYCOMMAND.0);
     }
     let mut parent = MF_POPUP | MF_STRING;
     if model.setup_open {

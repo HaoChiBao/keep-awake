@@ -18,7 +18,7 @@ use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteFontCollection, DWRITE_FACTORY_TYPE_SHARED,
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT,
     DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_METRICS,
 };
 use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWA_SYSTEMBACKDROP_TYPE,
@@ -42,40 +42,31 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetParent, GetWindowLongPtrW,
-    GetWindowTextW, SendMessageW, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
-    CREATESTRUCTW, GWLP_USERDATA, GWL_STYLE, HMENU, SWP_NOZORDER, SW_HIDE, SW_SHOW,
+    GetWindowTextW, PostMessageW, SendMessageW, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
+    ShowWindow,
+    CREATESTRUCTW, GWLP_USERDATA, HMENU, SWP_NOZORDER, SW_SHOW,
     WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
-    WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_NCCREATE, WM_PAINT, WM_SETICON, WS_CAPTION,
+    WM_KEYDOWN, WM_LBUTTONDOWN, WM_NCCREATE, WM_PAINT, WM_SETICON, WS_CAPTION,
     WS_CHILD, WS_CLIPCHILDREN, WS_EX_CONTROLPARENT, WS_GROUP, WS_OVERLAPPED, WS_SYSMENU,
     WS_TABSTOP, WS_VISIBLE,
 };
 
 use crate::draw::paint_badge;
 use crate::scene::{Color, Geometry};
-use crate::settings::{
-    custom_helper, digits_only, normalize_minutes, parse_minutes, preset_caption, resolved_custom,
-    DurationChoice, Mode, Settings, TAGLINE,
-};
+use crate::settings::{preset_caption, DurationChoice, Mode, Settings, TAGLINE};
 use crate::text::wide;
 
 pub const IDC_MODE_LABEL: i32 = 101;
 pub const IDC_TIMER: i32 = 102;
 pub const IDC_ALWAYS: i32 = 103;
+pub const IDC_15: i32 = 109;
 pub const IDC_30: i32 = 110;
 pub const IDC_60: i32 = 111;
-pub const IDC_120: i32 = 112;
-pub const IDC_CUSTOM: i32 = 113;
 pub const IDC_CAPTION: i32 = 120;
-pub const IDC_MINUTES: i32 = 121;
-pub const IDC_EDIT: i32 = 122;
-pub const IDC_HELPER: i32 = 123;
 pub const IDC_HOTKEY: i32 = 130;
 pub const IDC_STARTUP: i32 = 131;
 const IDOK: i32 = 1;
 const IDCANCEL: i32 = 2;
-const EM_SETSEL: u32 = 177;
-const EM_LIMITTEXT: u32 = 197;
-const EN_CHANGE: u32 = 768;
 const BM_SETCHECK: u32 = 241;
 const BM_GETCHECK: u32 = 240;
 const BST_CHECKED: usize = 1;
@@ -83,11 +74,11 @@ const CLIENT_W: f32 = 440.0;
 const CLIENT_H: f32 = 486.0;
 
 static ARROW_NAV: AtomicBool = AtomicBool::new(false);
-static EDITING: AtomicBool = AtomicBool::new(false);
 
 pub struct FormResult {
     pub settings: Settings,
-    pub startup: bool,
+    pub startup: Option<bool>,
+    pub defaults: bool,
 }
 
 pub struct SetupState {
@@ -97,10 +88,7 @@ pub struct SetupState {
     pub first_run: bool,
     pub mode_timer: bool,
     pub choice: DurationChoice,
-    pub custom_text: String,
     pub startup: bool,
-    pub previous_custom: u32,
-    pub focus_custom: bool,
     pub icon_small: windows::Win32::UI::WindowsAndMessaging::HICON,
     pub icon_big: windows::Win32::UI::WindowsAndMessaging::HICON,
     pub pending_done: Option<FormResult>,
@@ -127,7 +115,6 @@ pub fn build(
     settings: &Settings,
     first_run: bool,
     startup_shown: bool,
-    focus_custom: bool,
     host: *mut (),
     on_done: unsafe fn(*mut (), FormResult),
     icon_small: windows::Win32::UI::WindowsAndMessaging::HICON,
@@ -152,14 +139,8 @@ pub fn build(
             None,
         )?
     };
-    let mut choice = DurationChoice::from_minutes(settings.timer_minutes);
-    let mut mode_timer = settings.mode == Mode::Timer;
-    let mut custom_text = settings.custom_minutes.to_string();
-    if focus_custom {
-        mode_timer = true;
-        choice = DurationChoice::Custom;
-        custom_text = settings.custom_minutes.to_string();
-    }
+    let choice = DurationChoice::from_minutes(settings.timer_minutes);
+    let mode_timer = settings.mode == Mode::Timer;
     let mut state = SetupState {
         hwnd,
         dpi,
@@ -167,10 +148,7 @@ pub fn build(
         first_run,
         mode_timer,
         choice,
-        custom_text,
         startup: if first_run { true } else { startup_shown },
-        previous_custom: settings.custom_minutes,
-        focus_custom,
         icon_small,
         icon_big,
         pending_done: None,
@@ -234,16 +212,12 @@ pub fn attach(state: &mut SetupState) {
     for id in [
         IDC_TIMER,
         IDC_ALWAYS,
+        IDC_15,
         IDC_30,
         IDC_60,
-        IDC_120,
-        IDC_CUSTOM,
-        IDC_EDIT,
         IDC_STARTUP,
         IDOK,
         IDC_CAPTION,
-        IDC_MINUTES,
-        IDC_HELPER,
         IDC_HOTKEY,
         IDC_MODE_LABEL,
     ] {
@@ -264,17 +238,9 @@ pub fn attach(state: &mut SetupState) {
     state.dpi = place_window(state.hwnd, state.first_run);
     layout(state);
     sync(state);
-    if state.focus_custom {
-        focus_edit(state.hwnd);
-    } else {
-        let id = if state.mode_timer {
-            IDC_TIMER
-        } else {
-            IDC_ALWAYS
-        };
-        unsafe {
-            let _ = SetFocus(child(state.hwnd, id));
-        }
+    let id = if state.mode_timer { IDC_TIMER } else { IDC_ALWAYS };
+    unsafe {
+        let _ = SetFocus(child(state.hwnd, id));
     }
 }
 
@@ -313,16 +279,12 @@ fn register(instance: HINSTANCE) -> windows::core::Result<()> {
 fn create_children(state: &SetupState) -> windows::core::Result<()> {
     let p = state.hwnd;
     button(p, "Timer", IDC_TIMER, WS_GROUP | WS_TABSTOP | radio())?;
-    button(p, "Always on", IDC_ALWAYS, radio())?;
-    button(p, "30 min", IDC_30, WS_GROUP | WS_TABSTOP | radio())?;
+    button(p, "Until off", IDC_ALWAYS, radio())?;
+    button(p, "15 min", IDC_15, WS_GROUP | WS_TABSTOP | radio())?;
+    button(p, "30 min", IDC_30, radio())?;
     button(p, "1 hour", IDC_60, radio())?;
-    button(p, "2 hours", IDC_120, radio())?;
-    button(p, "Custom", IDC_CUSTOM, radio())?;
     stat(p, "Default mode", IDC_MODE_LABEL)?;
     stat(p, "Turns off after 1 hour.", IDC_CAPTION)?;
-    stat(p, "minutes", IDC_MINUTES)?;
-    edit(p)?;
-    stat(p, "", IDC_HELPER)?;
     stat(p, "Ctrl+Shift+Space", IDC_HOTKEY)?;
     button(
         p,
@@ -382,27 +344,6 @@ fn stat(parent: HWND, text: &str, id: i32) -> windows::core::Result<HWND> {
     }
 }
 
-fn edit(parent: HWND) -> windows::core::Result<HWND> {
-    unsafe {
-        let hwnd = CreateWindowExW(
-            WINDOW_EX_STYLE::default(),
-            w!("EDIT"),
-            w!(""),
-            WS_CHILD | WS_TABSTOP | WINDOW_STYLE(0x80) | WINDOW_STYLE(0x2000),
-            0,
-            0,
-            10,
-            10,
-            parent,
-            HMENU(IDC_EDIT as *mut _),
-            None,
-            None,
-        )?;
-        let _ = SendMessageW(hwnd, EM_LIMITTEXT, WPARAM(4), LPARAM(0));
-        Ok(hwnd)
-    }
-}
-
 fn layout(state: &SetupState) {
     let s = state.dpi as f32 / 96.0;
     let card = dip(24.0, 116.0, 392.0, 185.0);
@@ -410,26 +351,20 @@ fn layout(state: &SetupState) {
     move_id(state.hwnd, IDC_TIMER, dip(card.x, card.y, 392.0, 48.0), s);
     move_id(
         state.hwnd,
+        IDC_15,
+        dip(card.x + 46.0, card.y + 50.0, 109.0, 32.0),
+        s,
+    );
+    move_id(
+        state.hwnd,
         IDC_30,
-        dip(card.x + 46.0, card.y + 50.0, 82.0, 32.0),
+        dip(card.x + 155.0, card.y + 50.0, 110.0, 32.0),
         s,
     );
     move_id(
         state.hwnd,
         IDC_60,
-        dip(card.x + 128.0, card.y + 50.0, 82.0, 32.0),
-        s,
-    );
-    move_id(
-        state.hwnd,
-        IDC_120,
-        dip(card.x + 210.0, card.y + 50.0, 82.0, 32.0),
-        s,
-    );
-    move_id(
-        state.hwnd,
-        IDC_CUSTOM,
-        dip(card.x + 292.0, card.y + 50.0, 82.0, 32.0),
+        dip(card.x + 265.0, card.y + 50.0, 109.0, 32.0),
         s,
     );
     move_id(
@@ -442,24 +377,6 @@ fn layout(state: &SetupState) {
         state.hwnd,
         IDC_CAPTION,
         dip(card.x + 44.0, card.y + 88.0, 332.0, 32.0),
-        s,
-    );
-    move_id(
-        state.hwnd,
-        IDC_EDIT,
-        dip(card.x + 54.0, card.y + 94.0, 52.0, 20.0),
-        s,
-    );
-    move_id(
-        state.hwnd,
-        IDC_MINUTES,
-        dip(card.x + 124.0, card.y + 94.0, 70.0, 20.0),
-        s,
-    );
-    move_id(
-        state.hwnd,
-        IDC_HELPER,
-        dip(card.x + 200.0, card.y + 94.0, 160.0, 20.0),
         s,
     );
     let card2 = dip(24.0, 313.0, 392.0, 97.0);
@@ -496,75 +413,19 @@ fn move_id(parent: HWND, id: i32, place: Dip, scale: f32) {
 fn sync(state: &SetupState) {
     set_checked(state.hwnd, IDC_TIMER, state.mode_timer);
     set_checked(state.hwnd, IDC_ALWAYS, !state.mode_timer);
+    set_checked(state.hwnd, IDC_15, state.choice == DurationChoice::M15);
     set_checked(state.hwnd, IDC_30, state.choice == DurationChoice::M30);
     set_checked(state.hwnd, IDC_60, state.choice == DurationChoice::M60);
-    set_checked(state.hwnd, IDC_120, state.choice == DurationChoice::M120);
-    set_checked(
-        state.hwnd,
-        IDC_CUSTOM,
-        state.choice == DurationChoice::Custom,
-    );
     set_checked(state.hwnd, IDC_STARTUP, state.startup);
     let timer = state.mode_timer;
-    for id in [IDC_30, IDC_60, IDC_120, IDC_CUSTOM] {
+    for id in [IDC_15, IDC_30, IDC_60] {
         unsafe {
             let _ = EnableWindow(child(state.hwnd, id), timer);
         }
     }
-    let custom = timer && state.choice == DurationChoice::Custom;
-    show_id(state.hwnd, IDC_EDIT, custom);
-    show_id(state.hwnd, IDC_MINUTES, custom);
-    show_id(
-        state.hwnd,
-        IDC_HELPER,
-        custom && helper_visible(&state.custom_text),
-    );
-    show_id(state.hwnd, IDC_CAPTION, timer && !custom);
-    if timer && !custom {
-        if let Some(text) = preset_caption(state.choice) {
-            set_text(child(state.hwnd, IDC_CAPTION), text);
-        }
-    }
-    if custom {
-        let current = window_text(child(state.hwnd, IDC_EDIT));
-        if current != state.custom_text {
-            EDITING.store(true, Ordering::Relaxed);
-            set_text(child(state.hwnd, IDC_EDIT), &state.custom_text);
-            EDITING.store(false, Ordering::Relaxed);
-        }
-        let helper = helper_line(&state.custom_text);
-        set_text(child(state.hwnd, IDC_HELPER), &helper);
-    }
-    let valid = !custom || parse_minutes(&normalize_minutes(&state.custom_text)).is_some();
+    set_text(child(state.hwnd, IDC_CAPTION), preset_caption(state.choice));
     unsafe {
-        let _ = EnableWindow(child(state.hwnd, IDOK), valid);
-    }
-}
-
-fn helper_visible(text: &str) -> bool {
-    helper_line(text).is_empty().not() || parse_minutes(&normalize_minutes(text)).is_none()
-}
-
-fn helper_line(text: &str) -> String {
-    let normalized = normalize_minutes(text);
-    match parse_minutes(&normalized) {
-        Some(n) => custom_helper(n).unwrap_or_default(),
-        None => "Enter 1 to 1440.".to_string(),
-    }
-}
-
-trait BoolNot {
-    fn not(self) -> bool;
-}
-impl BoolNot for bool {
-    fn not(self) -> bool {
-        !self
-    }
-}
-
-fn show_id(parent: HWND, id: i32, on: bool) {
-    unsafe {
-        let _ = ShowWindow(child(parent, id), if on { SW_SHOW } else { SW_HIDE });
+        let _ = EnableWindow(child(state.hwnd, IDOK), true);
     }
 }
 
@@ -584,43 +445,20 @@ fn child(parent: HWND, id: i32) -> HWND {
 }
 
 pub fn command(state: &mut SetupState, id: i32, note: u32) -> bool {
-    if id == IDC_EDIT && note == EN_CHANGE {
-        if EDITING.load(Ordering::Relaxed) {
-            return false;
-        }
-        let raw = window_text(child(state.hwnd, IDC_EDIT));
-        let digits = digits_only(&raw);
-        if digits != raw {
-            EDITING.store(true, Ordering::Relaxed);
-            set_text(child(state.hwnd, IDC_EDIT), &digits);
-            EDITING.store(false, Ordering::Relaxed);
-        }
-        state.custom_text = digits;
-        sync(state);
-        return true;
-    }
     if note != 0 {
         return false;
     }
     match id {
         IDC_TIMER => state.mode_timer = true,
         IDC_ALWAYS => state.mode_timer = false,
+        IDC_15 => state.choice = DurationChoice::M15,
         IDC_30 => state.choice = DurationChoice::M30,
         IDC_60 => state.choice = DurationChoice::M60,
-        IDC_120 => state.choice = DurationChoice::M120,
-        IDC_CUSTOM => {
-            state.choice = DurationChoice::Custom;
-            state.mode_timer = true;
-            if !ARROW_NAV.load(Ordering::Relaxed) {
-                focus_edit(state.hwnd);
-            }
-            ARROW_NAV.store(false, Ordering::Relaxed);
-        }
         IDC_STARTUP => {
             state.startup = checked(child(state.hwnd, IDC_STARTUP));
         }
         IDOK => return finish(state),
-        IDCANCEL => return close_without_save(state),
+        IDCANCEL => return dismiss(state),
         _ => return false,
     }
     sync(state);
@@ -628,19 +466,6 @@ pub fn command(state: &mut SetupState, id: i32, note: u32) -> bool {
 }
 
 fn finish(state: &mut SetupState) -> bool {
-    let custom = resolved_custom(&state.custom_text, state.previous_custom);
-    let minutes = if state.mode_timer {
-        if state.choice == DurationChoice::Custom {
-            match parse_minutes(&normalize_minutes(&state.custom_text)) {
-                Some(n) => n,
-                None => return false,
-            }
-        } else {
-            state.choice.minutes(custom)
-        }
-    } else {
-        state.choice.minutes(custom)
-    };
     state.pending_done = Some(FormResult {
         settings: Settings {
             setup_completed: true,
@@ -649,25 +474,28 @@ fn finish(state: &mut SetupState) -> bool {
             } else {
                 Mode::Always
             },
-            timer_minutes: minutes,
-            custom_minutes: custom,
+            timer_minutes: state.choice.minutes(),
         },
-        startup: state.startup,
+        startup: Some(state.startup),
+        defaults: true,
     });
     true
 }
 
-fn close_without_save(state: &mut SetupState) -> bool {
-    state.pending_close = true;
-    false
-}
-
-fn focus_edit(parent: HWND) {
-    let edit = child(parent, IDC_EDIT);
-    unsafe {
-        let _ = SetFocus(edit);
-        let _ = SendMessageW(edit, EM_SETSEL, WPARAM(0), LPARAM(-1));
+fn dismiss(state: &mut SetupState) -> bool {
+    if state.first_run {
+        state.pending_done = Some(FormResult {
+            settings: Settings {
+                setup_completed: true,
+                ..Settings::default()
+            },
+            startup: None,
+            defaults: false,
+        });
+    } else {
+        state.pending_close = true;
     }
+    false
 }
 
 fn checked(hwnd: HWND) -> bool {
@@ -706,14 +534,6 @@ pub fn paint(state: &mut SetupState, geometry: &Geometry, light: bool, high_cont
         }
         paint_cards(&state.target, &tokens, scale, high_contrast);
         paint_track(&state.target, &tokens, scale);
-        if state.mode_timer && state.choice == DurationChoice::Custom {
-            paint_field(
-                &state.target,
-                &tokens,
-                scale,
-                parse_minutes(&normalize_minutes(&state.custom_text)).is_some(),
-            );
-        }
         let _ = paint_badge(
             &state.target,
             &state.factory,
@@ -934,7 +754,6 @@ struct Tokens {
     accent_hover: Color,
     accent_pressed: Color,
     on_accent: Color,
-    error: Color,
     focus: Color,
     key_bg: Color,
     key_stroke: Color,
@@ -970,7 +789,6 @@ fn tokens(light: bool, hc: bool) -> Tokens {
             accent_hover: hi,
             accent_pressed: hi,
             on_accent: on,
-            error: ink,
             focus: ink,
             key_bg: window,
             key_stroke: ink,
@@ -1000,7 +818,6 @@ fn tokens(light: bool, hc: bool) -> Tokens {
             accent_hover: hex(0x8F, 0x51, 0x00, 1.0),
             accent_pressed: hex(0x7A, 0x45, 0x00, 1.0),
             on_accent: hex(0xFF, 0xFF, 0xFF, 1.0),
-            error: hex(0xC4, 0x2B, 0x1C, 1.0),
             focus: hex(0x1B, 0x1B, 0x1B, 1.0),
             key_bg: hex(0xFF, 0xFF, 0xFF, 1.0),
             key_stroke: hex(0xE5, 0xE5, 0xE5, 1.0),
@@ -1029,7 +846,6 @@ fn tokens(light: bool, hc: bool) -> Tokens {
             accent_hover: hex(0xFF, 0xCB, 0x66, 1.0),
             accent_pressed: hex(0xE9, 0xAE, 0x40, 1.0),
             on_accent: hex(0x1A, 0x1A, 0x1A, 1.0),
-            error: hex(0xFF, 0x99, 0xA4, 1.0),
             focus: hex(0xFF, 0xFF, 0xFF, 1.0),
             key_bg: hex(0x3A, 0x3A, 0x3A, 1.0),
             key_stroke: ink(1.0, 0.08),
@@ -1259,6 +1075,13 @@ unsafe extern "system" fn setup_proc(
     match msg {
         WM_ERASEBKGND => LRESULT(1),
         WM_CLOSE | WM_KEYDOWN if msg == WM_CLOSE || wparam.0 as u16 == VK_ESCAPE.0 => {
+            dismiss(&mut *ptr);
+            let pending = (*ptr).pending_done.take();
+            if let Some(result) = pending {
+                let host = (*ptr).host;
+                let on_done = (*ptr).on_done;
+                on_done(host, result);
+            }
             let _ = DestroyWindow(hwnd);
             LRESULT(0)
         }
@@ -1303,21 +1126,6 @@ fn paint_track(target: &ID2D1DCRenderTarget, tokens: &Tokens, scale: f32) {
     let place = px(dip(68.0, 164.0, 332.0, 36.0), scale);
     fill_round(target, &place, snap(8.0, scale), tokens.track);
     stroke_round(target, &place, snap(8.0, scale), 1.0, tokens.control_stroke);
-}
-
-fn paint_field(target: &ID2D1DCRenderTarget, tokens: &Tokens, scale: f32, valid: bool) {
-    let place = px(dip(68.0, 204.0, 72.0, 32.0), scale);
-    fill_round(target, &place, snap(4.0, scale), tokens.control_alt);
-    let color = if valid { tokens.accent } else { tokens.error };
-    let y = place.bottom as f32 - snap(2.0, scale);
-    fill_rect(
-        target,
-        place.left as f32,
-        y,
-        place.right as f32,
-        place.bottom as f32,
-        color,
-    );
 }
 
 fn fill_round(target: &ID2D1DCRenderTarget, place: &RECT, radius: f32, color: Color) {
@@ -1415,20 +1223,10 @@ fn paint_control(state: &mut SetupState, hwnd: HWND, id: i32) {
             );
         }
         IDC_TIMER | IDC_ALWAYS => paint_radio(state, hwnd, id, w, h, scale, &tokens),
-        IDC_30 | IDC_60 | IDC_120 | IDC_CUSTOM => {
-            paint_segment(state, hwnd, id, w, h, scale, &tokens)
-        }
-        IDC_CAPTION | IDC_MINUTES | IDC_HELPER => {
+        IDC_15 | IDC_30 | IDC_60 => paint_segment(state, hwnd, id, w, h, scale, &tokens),
+        IDC_CAPTION => {
             let label = window_text(hwnd);
-            let bad =
-                id == IDC_HELPER && parse_minutes(&normalize_minutes(&state.custom_text)).is_none();
-            let color = if bad {
-                tokens.error
-            } else if id == IDC_MINUTES {
-                tokens.text
-            } else {
-                tokens.text2
-            };
+            let color = tokens.text2;
             let _ = draw_text(
                 &state.write,
                 &state.target,
@@ -1454,8 +1252,6 @@ fn paint_control(state: &mut SetupState, hwnd: HWND, id: i32) {
         && id != IDC_HOTKEY
         && id != IDC_MODE_LABEL
         && id != IDC_CAPTION
-        && id != IDC_HELPER
-        && id != IDC_MINUTES
     {
         let inset = if is_segment(id) {
             snap(1.0, scale)
@@ -1485,7 +1281,7 @@ fn paint_control(state: &mut SetupState, hwnd: HWND, id: i32) {
 }
 
 fn is_segment(id: i32) -> bool {
-    matches!(id, IDC_30 | IDC_60 | IDC_120 | IDC_CUSTOM)
+    matches!(id, IDC_15 | IDC_30 | IDC_60)
 }
 
 fn shows_focus(owner: HWND, hwnd: HWND) -> bool {
@@ -1585,10 +1381,9 @@ fn paint_segment(
     tokens: &Tokens,
 ) {
     let selected = match id {
+        IDC_15 => state.choice == DurationChoice::M15,
         IDC_30 => state.choice == DurationChoice::M30,
-        IDC_60 => state.choice == DurationChoice::M60,
-        IDC_120 => state.choice == DurationChoice::M120,
-        _ => state.choice == DurationChoice::Custom,
+        _ => state.choice == DurationChoice::M60,
     };
     let enabled = state.mode_timer;
     let fill = if !enabled {
@@ -1657,7 +1452,7 @@ fn paint_hotkey(state: &SetupState, hwnd: HWND, w: f32, _h: f32, scale: f32, tok
     let mut total = 0.0;
     let widths: Vec<f32> = parts
         .iter()
-        .map(|part| snap(part.chars().count() as f32 * 7.2 + 16.0, scale))
+        .map(|part| keycap_width(&state.write, part, scale))
         .collect();
     for (i, width) in widths.iter().enumerate() {
         total += width;
@@ -1846,17 +1641,17 @@ unsafe extern "system" fn child_proc(
     _data: usize,
 ) -> LRESULT {
     let id = _id as i32;
-    if msg == WM_ERASEBKGND && id != IDC_EDIT {
+    if msg == WM_ERASEBKGND {
         return LRESULT(1);
     }
-    if msg == WM_PAINT && id != IDC_EDIT && _data != 0 {
+    if msg == WM_PAINT && _data != 0 {
         paint_control(&mut *(_data as *mut SetupState), hwnd, id);
         return LRESULT(0);
     }
     if msg == WM_KEYDOWN && wparam.0 as u16 == VK_ESCAPE.0 {
         let parent = GetParent(hwnd).unwrap_or_default();
         if !parent.0.is_null() {
-            let _ = DestroyWindow(parent);
+            let _ = PostMessageW(parent, WM_CLOSE, WPARAM(0), LPARAM(0));
         }
         return LRESULT(0);
     }
@@ -1869,18 +1664,29 @@ unsafe extern "system" fn child_proc(
         }
     } else if msg == WM_LBUTTONDOWN {
         ARROW_NAV.store(false, Ordering::Relaxed);
-    } else if msg == WM_KILLFOCUS && GetWindowLongPtrW(hwnd, GWL_STYLE) != 0 {
-        let parent = GetParent(hwnd).unwrap_or_default();
-        let ptr = GetWindowLongPtrW(parent, GWLP_USERDATA) as *mut SetupState;
-        if !ptr.is_null() && child((*ptr).hwnd, IDC_EDIT) == hwnd {
-            let normalized = normalize_minutes(&window_text(hwnd));
-            (*ptr).custom_text = normalized.clone();
-            EDITING.store(true, Ordering::Relaxed);
-            set_text(hwnd, &normalized);
-            EDITING.store(false, Ordering::Relaxed);
-        }
     }
     DefSubclassProc(hwnd, msg, wparam, lparam)
+}
+
+fn keycap_width(write: &IDWriteFactory, text: &str, scale: f32) -> f32 {
+    let Ok(format) = text_format(
+        write,
+        "Segoe UI Variable Text",
+        DWRITE_FONT_WEIGHT_SEMI_BOLD,
+        12.0 * scale,
+    ) else {
+        return snap(16.0 + text.chars().count() as f32 * 8.0, scale);
+    };
+    let chars = wide(text);
+    let body = &chars[..chars.len().saturating_sub(1)];
+    let Ok(layout) = (unsafe { write.CreateTextLayout(body, &format, 400.0, 40.0) }) else {
+        return snap(16.0 + text.chars().count() as f32 * 8.0, scale);
+    };
+    let mut metrics = DWRITE_TEXT_METRICS::default();
+    if unsafe { layout.GetMetrics(&mut metrics) }.is_err() {
+        return snap(16.0 + text.chars().count() as f32 * 8.0, scale);
+    }
+    snap(metrics.width / scale + 16.0, scale)
 }
 
 pub fn set_hotkey_label(hwnd: HWND, label: &str) {
