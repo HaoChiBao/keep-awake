@@ -1066,8 +1066,17 @@ fn place_text(
     tabular(write, &layout, body.len() as u32);
     let mut metrics = DWRITE_TEXT_METRICS::default();
     unsafe { layout.GetMetrics(&mut metrics)? };
+    // Glyphs can paint past the typographic width. End-anchored runs (the pill
+    // label and the footer) pull that spill back so the ink stops at x + width.
+    let spill = if leading {
+        unsafe { layout.GetOverhangMetrics() }
+            .map(|over| over.right.max(0.0))
+            .unwrap_or(0.0)
+    } else {
+        0.0
+    };
     let origin = if leading {
-        point(x, y - metrics.height * 0.5)
+        point(x - spill, y - metrics.height * 0.5)
     } else {
         point(x - metrics.width * 0.5, y - metrics.height * 0.5)
     };
