@@ -15,11 +15,11 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Brush, ID2D1DCRenderTarget, ID2D1Factory, ID2D1Geometry, ID2D1Layer,
     ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE,
     D2D1_ARC_SIZE_SMALL, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES,
-    D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_SOLID, D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-    D2D1_FEATURE_LEVEL_DEFAULT, D2D1_LAYER_OPTIONS_NONE, D2D1_LAYER_PARAMETERS,
-    D2D1_LINE_JOIN_ROUND, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
-    D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
-    D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_SWEEP_DIRECTION_CLOCKWISE,
+    D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_SOLID, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT, D2D1_LAYER_OPTIONS_NONE,
+    D2D1_LAYER_PARAMETERS, D2D1_LINE_JOIN_ROUND, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
+    D2D1_STROKE_STYLE_PROPERTIES, D2D1_SWEEP_DIRECTION_CLOCKWISE,
     D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
 use windows::Win32::Graphics::DirectWrite::{
@@ -77,6 +77,8 @@ pub struct Renderer {
     mem: HDC,
     dib: HBITMAP,
     old: HGDIOBJ,
+    #[cfg(test)]
+    bits: *mut u8,
     px_w: i32,
     px_h: i32,
 }
@@ -100,6 +102,8 @@ impl Renderer {
             mem,
             dib: HBITMAP::default(),
             old: HGDIOBJ::default(),
+            #[cfg(test)]
+            bits: std::ptr::null_mut(),
             px_w: 0,
             px_h: 0,
         })
@@ -107,8 +111,12 @@ impl Renderer {
 
     pub fn text_dip(&self, text: &str, size_dip: f32, weight: i32, dpi: f32) -> f32 {
         let scale = if dpi > 0.0 { dpi / 96.0 } else { 1.0 };
-        let Ok(format) = text_format(&self.write, "Segoe UI Variable Text", weight, size_dip * scale)
-        else {
+        let Ok(format) = text_format(
+            &self.write,
+            "Segoe UI Variable Text",
+            weight,
+            size_dip * scale,
+        ) else {
             return size_dip * 0.6 * text.chars().count() as f32;
         };
         let chars = wide(text);
@@ -142,6 +150,11 @@ impl Renderer {
     }
 
     pub fn paint(&mut self, hwnd: HWND, geometry: &Geometry, frame: &Frame) -> Result<()> {
+        self.draw_frame(geometry, frame)?;
+        present(hwnd, self.mem, frame)
+    }
+
+    fn draw_frame(&mut self, geometry: &Geometry, frame: &Frame) -> Result<()> {
         self.ensure(frame.px_w, frame.px_h)?;
         let target = self.target.as_ref().unwrap();
         let rect = RECT {
@@ -173,7 +186,6 @@ impl Renderer {
             let ended = target.EndDraw(None, None);
             drawn?;
             ended?;
-            present(hwnd, self.mem, frame)?;
         }
         Ok(())
     }
@@ -188,6 +200,10 @@ impl Renderer {
                 SelectObject(self.mem, self.old);
                 let _ = DeleteObject(HGDIOBJ(self.dib.0));
                 self.dib = HBITMAP::default();
+                #[cfg(test)]
+                {
+                    self.bits = std::ptr::null_mut();
+                }
             }
         }
         let info = BITMAPINFO {
@@ -206,6 +222,10 @@ impl Renderer {
         let dib = unsafe { CreateDIBSection(self.mem, &info, DIB_RGB_COLORS, &mut bits, None, 0)? };
         self.old = unsafe { SelectObject(self.mem, HGDIOBJ(dib.0)) };
         self.dib = dib;
+        #[cfg(test)]
+        {
+            self.bits = bits.cast();
+        }
         self.px_w = px_w;
         self.px_h = px_h;
         if self.target.is_none() {
@@ -331,7 +351,17 @@ fn paint_frame(
     }
     if !frame.high_contrast {
         if let Some(bitmap) = shadow_bitmap(
-            target, x0, y0, x1, y1, frame.px_w, frame.px_h, scale, theme, opacity,
+            target,
+            x0,
+            y0,
+            x1,
+            y1,
+            (y1 - y0) * 0.5,
+            frame.px_w,
+            frame.px_h,
+            scale,
+            theme,
+            opacity,
         )? {
             let dest = D2D_RECT_F {
                 left: 0.0,
@@ -451,29 +481,32 @@ fn paint_expand(
         )
     };
     let opacity = values.pill_opacity.clamp(0.0, 1.0);
-    if opacity <= 0.001 && panel.reveal <= 0.001 && panel.open_w <= 0.001 && panel.ghost <= 0.001
-    {
+    if opacity <= 0.001 && panel.reveal <= 0.001 && panel.open_w <= 0.001 && panel.ghost <= 0.001 {
         return Ok(());
     }
     let r = panel.reveal.max(values.expand).clamp(0.0, 1.0);
     let pill_w = panel::pill_width(frame.text_dip);
-    let settled = (r <= 0.001 || r >= 0.999) && (panel.open_w <= 0.001 || panel.open_w >= 0.999);
-    let mut shape = panel::container(r, pill_w, panel.open_w, panel.open_h);
-    if settled {
-        shape.x = snap(shape.x, scale) / scale;
-        shape.y = snap(shape.y, scale) / scale;
-        shape.w = snap(shape.w, scale) / scale;
-        shape.h = snap(shape.h, scale) / scale;
-    }
+    let settled = panel::shape_settled(r, panel.open_w, panel.open_h);
+    let shape = panel::container(r, pill_w, panel.open_w, panel.open_h);
     let hover_surface = if frame.light {
         Color::from_bytes(240, 240, 240, 0.97)
     } else {
         Color::from_bytes(48, 48, 48, 0.92)
     };
     let hover_line = if frame.light {
-        Color { r: 0.0, g: 0.0, b: 0.0, a: 0.22 }
+        Color {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 0.22,
+        }
     } else {
-        Color { r: 1.0, g: 1.0, b: 1.0, a: 0.20 }
+        Color {
+            r: 1.0,
+            g: 1.0,
+            b: 1.0,
+            a: 0.20,
+        }
     };
     let tint = if frame.high_contrast {
         0.0
@@ -487,13 +520,23 @@ fn paint_expand(
     unsafe {
         target.SetTransform(&scale_about(cx, cy, panel.press));
     }
-    let x0 = snap(shape.x, scale);
-    let y0 = snap(shape.y, scale);
-    let x1 = snap(shape.x + shape.w, scale);
-    let y1 = snap(shape.y + shape.h, scale);
+    let x0 = panel::device_px(shape.x, scale, settled);
+    let y0 = panel::device_px(shape.y, scale, settled);
+    let x1 = panel::device_px(shape.x + shape.w, scale, settled);
+    let y1 = panel::device_px(shape.y + shape.h, scale, settled);
     if !frame.high_contrast {
         if let Some(bitmap) = shadow_bitmap(
-            target, x0, y0, x1, y1, frame.px_w, frame.px_h, scale, theme, opacity,
+            target,
+            x0,
+            y0,
+            x1,
+            y1,
+            panel::device_px(shape.r, scale, settled),
+            frame.px_w,
+            frame.px_h,
+            scale,
+            theme,
+            opacity,
         )? {
             let dest = D2D_RECT_F {
                 left: 0.0,
@@ -512,9 +555,29 @@ fn paint_expand(
             }
         }
     }
-    let radius = snap(shape.r, scale);
-    fill_round(target, x0, y0, x1, y1, radius, fill_color, opacity.max(panel.surface))?;
-    stroke_round(target, x0, y0, x1, y1, radius, line_color, opacity, scale, frame.high_contrast)?;
+    let radius = panel::device_px(shape.r, scale, settled);
+    fill_round(
+        target,
+        x0,
+        y0,
+        x1,
+        y1,
+        radius,
+        fill_color,
+        opacity.max(panel.surface),
+    )?;
+    stroke_round(
+        target,
+        x0,
+        y0,
+        x1,
+        y1,
+        radius,
+        line_color,
+        opacity,
+        scale,
+        frame.high_contrast,
+    )?;
     if panel.ghost > 0.001 && panel.open_w < 0.999 {
         let full = panel::panel_rect();
         fill_round(
@@ -528,19 +591,26 @@ fn paint_expand(
             panel.ghost * opacity,
         )?;
     }
-    let clip = if panel.ghost > 0.5 {
-        panel::panel_rect()
+    let (clip_x0, clip_y0, clip_x1, clip_y1, clip_r) = if panel.ghost > 0.5 {
+        let full = panel::panel_rect();
+        (
+            snap(full.x, scale),
+            snap(full.y, scale),
+            snap(full.x + full.w, scale),
+            snap(full.y + full.h, scale),
+            snap(full.r, scale),
+        )
     } else {
-        shape
+        (x0, y0, x1, y1, radius)
     };
     clip_round(
         target,
         factory,
-        snap(clip.x, scale),
-        snap(clip.y, scale),
-        snap(clip.x + clip.w, scale),
-        snap(clip.y + clip.h, scale),
-        snap(clip.r, scale),
+        clip_x0,
+        clip_y0,
+        clip_x1,
+        clip_y1,
+        clip_r,
         |target| paint_expand_content(target, write, geometry, frame, scale, text, accent, warn),
     )?;
     unsafe {
@@ -571,7 +641,12 @@ fn paint_expand(
         let ring = solid_brush(target, accent, opacity)?;
         let radius = snap(16.0, scale);
         unsafe {
-            target.DrawEllipse(&ellipse(cx, cy, radius), &ring, snap(2.0, scale).max(1.0), None);
+            target.DrawEllipse(
+                &ellipse(cx, cy, radius),
+                &ring,
+                snap(2.0, scale).max(1.0),
+                None,
+            );
         }
     }
     Ok(())
@@ -589,7 +664,10 @@ fn paint_expand_content(
 ) -> Result<()> {
     let panel = &frame.panel;
     let values = &frame.values;
-    let pill = panel::pill_rect(panel.reveal.max(values.expand), panel::pill_width(frame.text_dip));
+    let pill = panel::pill_rect(
+        panel.reveal.max(values.expand),
+        panel::pill_width(frame.text_dip),
+    );
     let room = panel::label_room(pill, frame.text_dip);
     let shown = values.label_opacity.max(panel.label) * panel.pill_label * room;
     if shown > 0.01 {
@@ -598,9 +676,23 @@ fn paint_expand_content(
             let brush = solid_brush(target, color, shown * values.pill_opacity.max(0.001))?;
             let size = panel::label_size(label);
             let width = frame.text_dip * scale;
-            let slide = (1.0 - shown) * snap(4.0, scale);
-            let right = snap(panel::footer_x(), scale) + slide;
-            place_text(target, write, label, size, 600, scale, right - width, snap(pill.y + pill.h * 0.5, scale), &brush, true)?;
+            let reveal = panel.reveal.max(values.expand);
+            let settled = panel::shape_settled(reveal, panel.open_w, panel.open_h);
+            let slide = (1.0 - shown) * panel::device_px(4.0, scale, settled);
+            let right = panel::device_px(panel::footer_x(), scale, settled) + slide;
+            let mid_y = panel::device_px(pill.y + pill.h * 0.5, scale, settled);
+            place_text(
+                target,
+                write,
+                label,
+                size,
+                600,
+                scale,
+                right - width,
+                mid_y,
+                &brush,
+                true,
+            )?;
         }
     }
     if panel.content <= 0.01 {
@@ -609,14 +701,29 @@ fn paint_expand_content(
     let content = panel.content * values.pill_opacity.max(panel.ghost);
     for (index, control) in panel::timers().into_iter().enumerate() {
         let item = panel::item_rect(index as u32);
-        let mut fill = Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 };
+        let mut fill = Color {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 0.0,
+        };
         if frame.selected == control {
             fill = accent;
         } else if frame.hot == control {
             fill = if frame.light {
-                Color { r: 0.0, g: 0.0, b: 0.0, a: 0.05 }
+                Color {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 0.05,
+                }
             } else {
-                Color { r: 1.0, g: 1.0, b: 1.0, a: 0.07 }
+                Color {
+                    r: 1.0,
+                    g: 1.0,
+                    b: 1.0,
+                    a: 0.07,
+                }
             };
         }
         if fill.a > 0.0 || frame.selected == control {
@@ -656,10 +763,16 @@ fn paint_expand_content(
         unsafe {
             target.SetTransform(&mul(
                 scale_about(mid_x, mid_y, press),
-                scale_about(snap(panel::DISC_CX, scale), snap(panel::DISC_CY, scale), panel.press),
+                scale_about(
+                    snap(panel::DISC_CX, scale),
+                    snap(panel::DISC_CY, scale),
+                    panel.press,
+                ),
             ));
         }
-        place_text(target, write, label, 12.0, 600, scale, mid_x, mid_y, &brush, false)?;
+        place_text(
+            target, write, label, 12.0, 600, scale, mid_x, mid_y, &brush, false,
+        )?;
         unsafe {
             target.SetTransform(&scale_about(
                 snap(panel::DISC_CX, scale),
@@ -686,18 +799,36 @@ fn paint_expand_content(
     }
     let off = panel::off_rect();
     let off_fill = if frame.pressed == Control::Off {
-        if frame.light { 0.12 } else { 0.16 }
+        if frame.light {
+            0.12
+        } else {
+            0.16
+        }
     } else if frame.hot == Control::Off {
-        if frame.light { 0.09 } else { 0.12 }
+        if frame.light {
+            0.09
+        } else {
+            0.12
+        }
     } else if frame.light {
         0.06
     } else {
         0.08
     };
     let off_color = if frame.light {
-        Color { r: 0.0, g: 0.0, b: 0.0, a: off_fill }
+        Color {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: off_fill,
+        }
     } else {
-        Color { r: 1.0, g: 1.0, b: 1.0, a: off_fill }
+        Color {
+            r: 1.0,
+            g: 1.0,
+            b: 1.0,
+            a: off_fill,
+        }
     };
     fill_round(
         target,
@@ -812,9 +943,18 @@ fn stroke_round(
     strong: bool,
 ) -> Result<()> {
     let brush = solid_brush(target, color, alpha)?;
-    let hair = if strong { snap(2.0, scale).max(1.0) } else { 1.0 };
+    let hair = if strong {
+        snap(2.0, scale).max(1.0)
+    } else {
+        1.0
+    };
     let shape = D2D1_ROUNDED_RECT {
-        rect: rect(x0 + hair * 0.5, y0 + hair * 0.5, x1 - hair * 0.5, y1 - hair * 0.5),
+        rect: rect(
+            x0 + hair * 0.5,
+            y0 + hair * 0.5,
+            x1 - hair * 0.5,
+            y1 - hair * 0.5,
+        ),
         radiusX: (radius - hair * 0.5).max(0.0),
         radiusY: (radius - hair * 0.5).max(0.0),
     };
@@ -895,13 +1035,20 @@ fn place_text(
     Ok(())
 }
 
-fn measure_layout(write: &IDWriteFactory, text: &str, size_dip: f32, weight: i32, scale: f32) -> f32 {
+fn measure_layout(
+    write: &IDWriteFactory,
+    text: &str,
+    size_dip: f32,
+    weight: i32,
+    scale: f32,
+) -> f32 {
     let Ok(format) = text_format(write, "Segoe UI Variable Text", weight, size_dip * scale) else {
         return 0.0;
     };
     let chars = wide(text);
     let body = &chars[..chars.len().saturating_sub(1)];
-    let Ok(layout) = (unsafe { write.CreateTextLayout(body, &format, 400.0 * scale, 40.0 * scale) })
+    let Ok(layout) =
+        (unsafe { write.CreateTextLayout(body, &format, 400.0 * scale, 40.0 * scale) })
     else {
         return 0.0;
     };
@@ -913,7 +1060,11 @@ fn measure_layout(write: &IDWriteFactory, text: &str, size_dip: f32, weight: i32
     metrics.width
 }
 
-fn tabular(write: &IDWriteFactory, layout: &windows::Win32::Graphics::DirectWrite::IDWriteTextLayout, len: u32) {
+fn tabular(
+    write: &IDWriteFactory,
+    layout: &windows::Win32::Graphics::DirectWrite::IDWriteTextLayout,
+    len: u32,
+) {
     if let Ok(typo) = unsafe { write.CreateTypography() } {
         unsafe {
             let _ = typo.AddFontFeature(DWRITE_FONT_FEATURE {
@@ -1234,6 +1385,7 @@ fn shadow_bitmap(
     y0: f32,
     x1: f32,
     y1: f32,
+    radius: f32,
     px_w: i32,
     px_h: i32,
     scale: f32,
@@ -1248,7 +1400,7 @@ fn shadow_bitmap(
     let mut mask = vec![0.0f32; w * h];
     for y in 0..h {
         for x in 0..w {
-            mask[y * w + x] = capsule_alpha(x as f32 + 0.5, y as f32 + 0.5, x0, y0, x1, y1);
+            mask[y * w + x] = round_alpha(x as f32 + 0.5, y as f32 + 0.5, x0, y0, x1, y1, radius);
         }
     }
     let mut image = vec![0u8; w * h * 4];
@@ -1307,16 +1459,15 @@ fn blend_premul(pixel: &mut [u8], color: Color, alpha: f32) {
     }
 }
 
-fn capsule_alpha(x: f32, y: f32, left: f32, top: f32, right: f32, bottom: f32) -> f32 {
-    let height = (bottom - top).max(1.0);
-    let radius = height * 0.5;
-    let cy = (top + bottom) * 0.5;
-    let ax = left + radius;
-    let bx = (right - radius).max(ax);
-    let px = x.clamp(ax, bx);
-    let dx = x - px;
+fn round_alpha(x: f32, y: f32, left: f32, top: f32, right: f32, bottom: f32, radius: f32) -> f32 {
+    let w = (right - left).max(1.0);
+    let h = (bottom - top).max(1.0);
+    let r = radius.max(0.0).min(w * 0.5).min(h * 0.5);
+    let cx = x.clamp(left + r, (right - r).max(left + r));
+    let cy = y.clamp(top + r, (bottom - r).max(top + r));
+    let dx = x - cx;
     let dy = y - cy;
-    let dist = (dx * dx + dy * dy).sqrt() - radius;
+    let dist = (dx * dx + dy * dy).sqrt() - r;
     (0.5 - dist).clamp(0.0, 1.0)
 }
 
@@ -1560,4 +1711,197 @@ fn polar(cx: f32, cy: f32, radius: f32, deg: f32) -> D2D_POINT_2F {
 #[allow(dead_code)]
 fn _font_fallback_name() -> windows::core::PCWSTR {
     w!("Segoe UI")
+}
+
+#[cfg(test)]
+impl Renderer {
+    fn copy_bgra(&self) -> Vec<u8> {
+        let n = (self.px_w.max(0) * self.px_h.max(0) * 4) as usize;
+        if self.bits.is_null() || n == 0 {
+            return Vec::new();
+        }
+        unsafe { std::slice::from_raw_parts(self.bits, n).to_vec() }
+    }
+}
+
+#[cfg(test)]
+mod snapshot {
+    use super::*;
+    use crate::scene;
+
+    #[test]
+    #[ignore = "Windows CI renders these PNGs and uploads them"]
+    fn snapshot_pngs() {
+        let geometry = scene::shipped().expect("geometry");
+        let mut renderer = Renderer::new().expect("renderer");
+        let dir =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/overlay-snapshots");
+        std::fs::create_dir_all(&dir).expect("snapshot dir");
+        let scales = [(96.0_f32, "100"), (144.0, "150")];
+        let themes = [(false, "dark"), (true, "light")];
+        for (dpi, scale_name) in scales {
+            for (light, theme) in themes {
+                render_png(
+                    &mut renderer,
+                    &geometry,
+                    &dir,
+                    &format!("rest-{theme}-{scale_name}"),
+                    dpi,
+                    light,
+                    Panel::default(),
+                );
+                render_png(
+                    &mut renderer,
+                    &geometry,
+                    &dir,
+                    &format!("hover-{theme}-{scale_name}"),
+                    dpi,
+                    light,
+                    Panel {
+                        reveal: 1.0,
+                        label: 1.0,
+                        pill_label: 1.0,
+                        ..Panel::default()
+                    },
+                );
+                render_png(
+                    &mut renderer,
+                    &geometry,
+                    &dir,
+                    &format!("panel-{theme}-{scale_name}"),
+                    dpi,
+                    light,
+                    Panel {
+                        reveal: 1.0,
+                        open_w: 1.0,
+                        open_h: 1.0,
+                        surface: 1.0,
+                        content: 1.0,
+                        pill_label: 0.0,
+                        ..Panel::default()
+                    },
+                );
+            }
+        }
+        let origin = Panel {
+            reveal: 1.0,
+            label: 1.0,
+            pill_label: 1.0,
+            ..Panel::default()
+        };
+        let timeline = panel::expand(&origin, false);
+        for t in [0.0_f32, 30.0, 60.0, 90.0, 120.0, 150.0, 180.0] {
+            let panel = panel::sample(&origin, &timeline.tracks, t);
+            render_png(
+                &mut renderer,
+                &geometry,
+                &dir,
+                &format!("expand-dark-100-{:03}", t as i32),
+                96.0,
+                false,
+                panel,
+            );
+        }
+    }
+
+    fn render_png(
+        renderer: &mut Renderer,
+        geometry: &Geometry,
+        dir: &std::path::Path,
+        name: &str,
+        dpi: f32,
+        light: bool,
+        panel: Panel,
+    ) {
+        let scale = dpi / 96.0;
+        let label = "24m";
+        let text_dip = renderer.text_dip(label, panel::label_size(label), 600, dpi);
+        let mut values = geometry.idle;
+        values.progress = 0.62;
+        values.progress_alpha = 1.0;
+        let frame = Frame {
+            values,
+            light,
+            high_contrast: false,
+            hc_window: Color {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 1.0,
+            },
+            hc_text: Color {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 1.0,
+            },
+            hc_gray: Color {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 1.0,
+            },
+            hc_highlight: Color {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 1.0,
+            },
+            hc_highlight_text: Color {
+                r: 1.0,
+                g: 1.0,
+                b: 1.0,
+                a: 1.0,
+            },
+            label: Some(label.to_string()),
+            panel,
+            text_dip,
+            primary: "24m".to_string(),
+            secondary: "left · ends 3:00".to_string(),
+            warn_text: false,
+            selected: Control::M60,
+            hot: Control::None,
+            pressed: Control::None,
+            focus: Control::None,
+            focus_visible: false,
+            dpi,
+            origin_x: 0,
+            origin_y: 0,
+            px_w: (geometry.canvas_w * scale).round() as i32,
+            px_h: (geometry.canvas_h * scale).round() as i32,
+        };
+        renderer.draw_frame(geometry, &frame).expect(name);
+        let bgra = renderer.copy_bgra();
+        let rgba = straight_rgba(&bgra);
+        assert!(
+            rgba.chunks(4).any(|px| px[3] > 0),
+            "{name} rendered an empty frame"
+        );
+        let path = dir.join(format!("{name}.png"));
+        let file = std::fs::File::create(&path).expect("png file");
+        let mut encoder = png::Encoder::new(file, frame.px_w as u32, frame.px_h as u32);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().expect("png header");
+        writer.write_image_data(&rgba).expect("png data");
+    }
+
+    fn straight_rgba(bgra: &[u8]) -> Vec<u8> {
+        let mut rgba = Vec::with_capacity(bgra.len());
+        let (pixels, _) = bgra.as_chunks::<4>();
+        for px in pixels {
+            let alpha = px[3];
+            if alpha == 0 {
+                rgba.extend_from_slice(&[0, 0, 0, 0]);
+                continue;
+            }
+            let scale = 255.0 / f32::from(alpha);
+            for channel in [px[2], px[1], px[0]] {
+                let straight = (f32::from(channel) * scale).round().min(255.0);
+                rgba.push(straight as u8);
+            }
+            rgba.push(alpha);
+        }
+        rgba
+    }
 }
