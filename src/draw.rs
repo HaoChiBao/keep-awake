@@ -149,11 +149,11 @@ impl Renderer {
         if unsafe { layout.GetMetrics(&mut metrics) }.is_err() {
             return size_dip * 0.6 * text.chars().count() as f32;
         }
-        // Match the draw script's getBBox width (ink), not the advance alone.
-        let ink = unsafe { layout.GetOverhangMetrics() }
-            .map(|over| metrics.width + over.left + over.right)
-            .unwrap_or(metrics.width);
-        ink.max(0.0) / scale
+        // Overhang is the amount the ink passes the layout box, so a short
+        // string in a wide box has a large negative right. Adding it to the
+        // advance cancels the width; add it to layoutWidth instead. That is
+        // the draw script's getBBox.
+        ink_px(&layout, &metrics) / scale
     }
 
     pub fn paint(&mut self, hwnd: HWND, geometry: &Geometry, frame: &Frame) -> Result<()> {
@@ -1681,42 +1681,88 @@ fn variable_weight_is_static(write: &IDWriteFactory, family: &str) -> bool {
         CHOICE.store(2, Ordering::Release);
         return true;
     };
-    let (semi_w, semi_face) = probe_face(write, &semi, 600);
-    let (regular_w, regular_face) = probe_face(write, &regular, 400);
-    let grown = semi_w - regular_w;
+    let semi_m = probe_face(write, &semi, 600);
+    let regular_m = probe_face(write, &regular, 400);
+    let grown = semi_m.advance - regular_m.advance;
     let frozen = grown < 0.4;
     CHOICE.store(if frozen { 2 } else { 1 }, Ordering::Release);
     println!(
-        "weight probe {family} 600-vs-400 = {grown:.2}px face {semi_face}/{regular_face} -> {}",
-        if frozen { "Segoe UI" } else { family }
+        "weight probe {family} advance {adv_s:.2}/{adv_r:.2} ink {ink_s:.2}/{ink_r:.2} face {face_s}/{face_r} layout {lay:.1} overhang {ol:.2}/{or:.2} -> {chosen}",
+        adv_s = semi_m.advance,
+        adv_r = regular_m.advance,
+        ink_s = semi_m.ink,
+        ink_r = regular_m.ink,
+        face_s = semi_m.face,
+        face_r = regular_m.face,
+        lay = semi_m.layout,
+        ol = semi_m.left,
+        or = semi_m.right,
+        chosen = if frozen { "Segoe UI" } else { family },
     );
     if frozen {
         if let Ok(fallback) = build_static(write, "Segoe UI", 600, 12.0) {
-            let (ink, face) = probe_face(write, &fallback, 600);
-            println!("weight fallback Segoe UI semibold ink={ink:.2}px face={face}");
+            let measured = probe_face(write, &fallback, 600);
+            println!(
+                "weight fallback Segoe UI semibold advance={:.2} ink={:.2} face={}",
+                measured.advance, measured.ink, measured.face
+            );
         }
     }
     frozen
 }
 
-fn probe_face(write: &IDWriteFactory, format: &IDWriteTextFormat, weight: i32) -> (f32, i32) {
+struct FaceProbe {
+    advance: f32,
+    ink: f32,
+    face: i32,
+    left: f32,
+    right: f32,
+    layout: f32,
+}
+
+fn probe_face(write: &IDWriteFactory, format: &IDWriteTextFormat, weight: i32) -> FaceProbe {
+    let empty = FaceProbe {
+        advance: 0.0,
+        ink: 0.0,
+        face: 0,
+        left: 0.0,
+        right: 0.0,
+        layout: 0.0,
+    };
     let chars = wide("24m");
     let body = &chars[..chars.len().saturating_sub(1)];
     let Ok(layout) = (unsafe { write.CreateTextLayout(body, format, 400.0, 40.0) }) else {
-        return (0.0, 0);
+        return empty;
     };
     pin_weight_layout(&layout, weight, body.len() as u32);
     tabular(write, &layout, body.len() as u32);
     let mut metrics = DWRITE_TEXT_METRICS::default();
     if unsafe { layout.GetMetrics(&mut metrics) }.is_err() {
-        return (0.0, 0);
+        return empty;
     }
-    let ink = unsafe { layout.GetOverhangMetrics() }
-        .map(|over| metrics.width + over.left + over.right)
-        .unwrap_or(metrics.width);
+    let over = unsafe { layout.GetOverhangMetrics() }.unwrap_or_default();
     let mut face = DWRITE_FONT_WEIGHT_NORMAL;
     let _ = unsafe { layout.GetFontWeight(0, &mut face, None) };
-    (ink.max(0.0), face.0)
+    FaceProbe {
+        advance: metrics.width,
+        ink: ink_px(&layout, &metrics),
+        face: face.0,
+        left: over.left,
+        right: over.right,
+        layout: metrics.layoutWidth,
+    }
+}
+
+fn ink_px(layout: &IDWriteTextLayout, metrics: &DWRITE_TEXT_METRICS) -> f32 {
+    let Some(over) = unsafe { layout.GetOverhangMetrics() }.ok() else {
+        return metrics.width;
+    };
+    let ink = metrics.layoutWidth + over.left + over.right;
+    if ink > 0.5 {
+        ink
+    } else {
+        metrics.width
+    }
 }
 
 fn build_format(
