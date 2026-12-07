@@ -25,7 +25,9 @@ use windows::Win32::Graphics::Direct2D::{
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteFactory6, IDWriteFontCollection, IDWriteTextFormat,
     IDWriteTextFormat3, IDWriteTextLayout, IDWriteTextLayout4, DWRITE_FACTORY_TYPE_SHARED,
-    DWRITE_FONT_AXIS_TAG_WEIGHT, DWRITE_FONT_AXIS_VALUE, DWRITE_FONT_FAMILY_MODEL_TYPOGRAPHIC,
+    DWRITE_FONT_AXIS_TAG, DWRITE_FONT_AXIS_TAG_OPTICAL_SIZE, DWRITE_FONT_AXIS_TAG_WEIGHT,
+    DWRITE_FONT_AXIS_VALUE,
+    DWRITE_FONT_FAMILY_MODEL_TYPOGRAPHIC,
     DWRITE_FONT_FEATURE, DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES, DWRITE_FONT_STRETCH_NORMAL,
     DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
     DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_METRICS,
@@ -1684,73 +1686,118 @@ fn variable_weight_is_static(write: &IDWriteFactory, family: &str) -> bool {
     let semi_m = probe_face(write, &semi, 600);
     let regular_m = probe_face(write, &regular, 400);
     let grown = semi_m.advance - regular_m.advance;
-    let frozen = grown < 0.4;
+    let static_note = build_static(write, "Segoe UI", 600, 12.0)
+        .ok()
+        .map(|format| probe_face(write, &format, 600));
+    // "Segoe UI Variable Text" is ahead of "Segoe UI" in the draw script's
+    // font stack. A variable cut whose 600 advance barely leaves 400 is the
+    // static text master, and CSS then falls through to Segoe UI semibold.
+    // That is the face whose "24m" is ~26 DIP.
+    let static_is_semibold = static_note
+        .as_ref()
+        .is_some_and(|face| face.advance >= semi_m.advance + 1.0 && semi_m.advance < 25.5);
+    let frozen = grown < 0.4 || static_is_semibold;
     CHOICE.store(if frozen { 2 } else { 1 }, Ordering::Release);
     println!(
-        "weight probe {family} advance {adv_s:.2}/{adv_r:.2} ink {ink_s:.2}/{ink_r:.2} face {face_s}/{face_r} layout {lay:.1} overhang {ol:.2}/{or:.2} -> {chosen}",
+        "weight probe {family} advance {adv_s:.2}/{adv_r:.2} before-pin {pre:.2} ink {ink_s:.2}/{ink_r:.2} face {face_s}/{face_r} wght {wght:.0} opsz {opsz:.1} -> {chosen} static-segoe {static_adv}",
         adv_s = semi_m.advance,
         adv_r = regular_m.advance,
+        pre = semi_m.before,
         ink_s = semi_m.ink,
         ink_r = regular_m.ink,
         face_s = semi_m.face,
         face_r = regular_m.face,
-        lay = semi_m.layout,
-        ol = semi_m.left,
-        or = semi_m.right,
+        wght = semi_m.wght,
+        opsz = semi_m.opsz,
         chosen = if frozen { "Segoe UI" } else { family },
+        static_adv = static_note
+            .as_ref()
+            .map(|m| format!("{:.2}/ink {:.2}", m.advance, m.ink))
+            .unwrap_or_else(|| "n/a".to_string()),
     );
-    if frozen {
-        if let Ok(fallback) = build_static(write, "Segoe UI", 600, 12.0) {
-            let measured = probe_face(write, &fallback, 600);
-            println!(
-                "weight fallback Segoe UI semibold advance={:.2} ink={:.2} face={}",
-                measured.advance, measured.ink, measured.face
-            );
-        }
-    }
     frozen
 }
 
 struct FaceProbe {
     advance: f32,
+    before: f32,
     ink: f32,
     face: i32,
-    left: f32,
-    right: f32,
-    layout: f32,
+    wght: f32,
+    opsz: f32,
 }
 
 fn probe_face(write: &IDWriteFactory, format: &IDWriteTextFormat, weight: i32) -> FaceProbe {
     let empty = FaceProbe {
         advance: 0.0,
+        before: 0.0,
         ink: 0.0,
         face: 0,
-        left: 0.0,
-        right: 0.0,
-        layout: 0.0,
+        wght: 0.0,
+        opsz: 0.0,
     };
     let chars = wide("24m");
     let body = &chars[..chars.len().saturating_sub(1)];
     let Ok(layout) = (unsafe { write.CreateTextLayout(body, format, 400.0, 40.0) }) else {
         return empty;
     };
+    let before = layout_advance(&layout);
     pin_weight_layout(&layout, weight, body.len() as u32);
     tabular(write, &layout, body.len() as u32);
     let mut metrics = DWRITE_TEXT_METRICS::default();
     if unsafe { layout.GetMetrics(&mut metrics) }.is_err() {
         return empty;
     }
-    let over = unsafe { layout.GetOverhangMetrics() }.unwrap_or_default();
     let mut face = DWRITE_FONT_WEIGHT_NORMAL;
     let _ = unsafe { layout.GetFontWeight(0, &mut face, None) };
+    let (wght, opsz) = layout_axes(&layout);
     FaceProbe {
         advance: metrics.width,
+        before,
         ink: ink_px(&layout, &metrics),
         face: face.0,
-        left: over.left,
-        right: over.right,
-        layout: metrics.layoutWidth,
+        wght,
+        opsz,
     }
+}
+
+fn layout_advance(layout: &IDWriteTextLayout) -> f32 {
+    let mut metrics = DWRITE_TEXT_METRICS::default();
+    if unsafe { layout.GetMetrics(&mut metrics) }.is_err() {
+        0.0
+    } else {
+        metrics.width
+    }
+}
+
+fn layout_axes(layout: &IDWriteTextLayout) -> (f32, f32) {
+    let Ok(variable) = layout.cast::<IDWriteTextLayout4>() else {
+        return (0.0, 0.0);
+    };
+    let count = unsafe { variable.GetFontAxisValueCount(0) } as usize;
+    if count == 0 {
+        return (0.0, 0.0);
+    }
+    let mut axes = vec![
+        DWRITE_FONT_AXIS_VALUE {
+            axisTag: DWRITE_FONT_AXIS_TAG_WEIGHT,
+            value: 0.0,
+        };
+        count
+    ];
+    if unsafe { variable.GetFontAxisValues(0, &mut axes, None) }.is_err() {
+        return (0.0, 0.0);
+    }
+    let value = |tag: u32| {
+        axes.iter()
+            .find(|axis| axis.axisTag == DWRITE_FONT_AXIS_TAG(tag))
+            .map(|axis| axis.value)
+            .unwrap_or(0.0)
+    };
+    (
+        value(DWRITE_FONT_AXIS_TAG_WEIGHT.0),
+        value(DWRITE_FONT_AXIS_TAG_OPTICAL_SIZE.0),
+    )
 }
 
 fn ink_px(layout: &IDWriteTextLayout, metrics: &DWRITE_TEXT_METRICS) -> f32 {
@@ -1773,24 +1820,35 @@ fn build_format(
 ) -> Result<IDWriteTextFormat> {
     let name = wide(family);
     let locale = wide("en-us");
-    let axes = [DWRITE_FONT_AXIS_VALUE {
-        axisTag: DWRITE_FONT_AXIS_TAG_WEIGHT,
-        value: weight as f32,
-    }];
+    // opsz tracks the em size. Leaving it unset keeps the small optical master,
+    // and "24m" at 12/600 then measures like regular text (~24 DIP, not ~26).
+    let axes = [
+        DWRITE_FONT_AXIS_VALUE {
+            axisTag: DWRITE_FONT_AXIS_TAG_WEIGHT,
+            value: weight as f32,
+        },
+        DWRITE_FONT_AXIS_VALUE {
+            axisTag: DWRITE_FONT_AXIS_TAG_OPTICAL_SIZE,
+            value: size.max(1.0),
+        },
+    ];
+    let weight_only = [axes[0]];
     if let Ok(factory) = write.cast::<IDWriteFactory6>() {
         if let Ok(collection) = unsafe {
             factory.GetSystemFontCollection(false, DWRITE_FONT_FAMILY_MODEL_TYPOGRAPHIC)
         } {
-            if let Ok(format) = unsafe {
-                factory.CreateTextFormat(
-                    windows::core::PCWSTR(name.as_ptr()),
-                    &collection,
-                    &axes,
-                    size.max(1.0),
-                    windows::core::PCWSTR(locale.as_ptr()),
-                )
-            } {
-                return format.cast();
+            for axes in [&axes[..], &weight_only[..]] {
+                if let Ok(format) = unsafe {
+                    factory.CreateTextFormat(
+                        windows::core::PCWSTR(name.as_ptr()),
+                        &collection,
+                        axes,
+                        size.max(1.0),
+                        windows::core::PCWSTR(locale.as_ptr()),
+                    )
+                } {
+                    return format.cast();
+                }
             }
         }
     }
@@ -1866,23 +1924,15 @@ fn pin_weight_format(format: &IDWriteTextFormat, weight: i32) {
 }
 
 fn pin_weight_layout(layout: &IDWriteTextLayout, weight: i32, len: u32) {
-    let range = DWRITE_TEXT_RANGE {
-        startPosition: 0,
-        length: len,
-    };
-    let face = if weight >= 600 {
-        DWRITE_FONT_WEIGHT_SEMI_BOLD
-    } else {
-        DWRITE_FONT_WEIGHT_NORMAL
-    };
-    let _ = unsafe { layout.SetFontWeight(face, range) };
     let Ok(variable) = layout.cast::<IDWriteTextLayout4>() else {
         return;
     };
     let weight = weight as f32;
+    let mut font_size = 0.0f32;
+    let _ = unsafe { layout.GetFontSize(0, &mut font_size, None) };
     let count = unsafe { variable.GetFontAxisValueCount(0) } as usize;
-    let axes = if count == 0 {
-        axes_with_weight(&[], weight)
+    let mut axes = if count == 0 {
+        Vec::new()
     } else {
         let mut current = vec![
             DWRITE_FONT_AXIS_VALUE {
@@ -1892,12 +1942,38 @@ fn pin_weight_layout(layout: &IDWriteTextLayout, weight: i32, len: u32) {
             count
         ];
         if unsafe { variable.GetFontAxisValues(0, &mut current, None) }.is_err() {
-            axes_with_weight(&[], weight)
+            Vec::new()
         } else {
-            axes_with_weight(&current, weight)
+            current
         }
     };
-    let _ = unsafe { variable.SetFontAxisValues(&axes, range) };
+    // SetFontWeight snaps a variable face to its static regular cut. The axis
+    // values are the weight. opsz stays on the em size so the text master,
+    // not the small one, draws the label.
+    set_axis(&mut axes, DWRITE_FONT_AXIS_TAG_WEIGHT, weight);
+    if font_size > 0.0 {
+        set_axis(&mut axes, DWRITE_FONT_AXIS_TAG_OPTICAL_SIZE, font_size);
+    }
+    let _ = unsafe {
+        variable.SetFontAxisValues(
+            &axes,
+            DWRITE_TEXT_RANGE {
+                startPosition: 0,
+                length: len,
+            },
+        )
+    };
+}
+
+fn set_axis(axes: &mut Vec<DWRITE_FONT_AXIS_VALUE>, tag: DWRITE_FONT_AXIS_TAG, value: f32) {
+    if let Some(axis) = axes.iter_mut().find(|axis| axis.axisTag == tag) {
+        axis.value = value;
+    } else {
+        axes.push(DWRITE_FONT_AXIS_VALUE {
+            axisTag: tag,
+            value,
+        });
+    }
 }
 
 fn brush_alpha(
