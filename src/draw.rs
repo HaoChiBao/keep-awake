@@ -23,11 +23,11 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    DWriteCreateFactory, IDWriteFactory, IDWriteFontCollection, IDWriteTextFormat,
+    DWriteCreateFactory, IDWriteFactory, IDWriteFactory6, IDWriteFontCollection, IDWriteTextFormat,
     IDWriteTextFormat3, IDWriteTextLayout, IDWriteTextLayout4, DWRITE_FACTORY_TYPE_SHARED,
-    DWRITE_FONT_AXIS_TAG_WEIGHT, DWRITE_FONT_AXIS_VALUE, DWRITE_FONT_FEATURE,
-    DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+    DWRITE_FONT_AXIS_TAG_WEIGHT, DWRITE_FONT_AXIS_VALUE, DWRITE_FONT_FAMILY_MODEL_TYPOGRAPHIC,
+    DWRITE_FONT_FEATURE, DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES, DWRITE_FONT_STRETCH_NORMAL,
+    DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
     DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_METRICS,
     DWRITE_TEXT_RANGE,
 };
@@ -149,7 +149,11 @@ impl Renderer {
         if unsafe { layout.GetMetrics(&mut metrics) }.is_err() {
             return size_dip * 0.6 * text.chars().count() as f32;
         }
-        metrics.width / scale
+        // Match the draw script's getBBox width (ink), not the advance alone.
+        let ink = unsafe { layout.GetOverhangMetrics() }
+            .map(|over| metrics.width + over.left + over.right)
+            .unwrap_or(metrics.width);
+        ink.max(0.0) / scale
     }
 
     pub fn paint(&mut self, hwnd: HWND, geometry: &Geometry, frame: &Frame) -> Result<()> {
@@ -1648,6 +1652,111 @@ fn text_format(
     weight: i32,
     size: f32,
 ) -> Result<IDWriteTextFormat> {
+    // "Segoe UI Variable Text" is a static cut on some Windows builds. Asking
+    // the v1 factory for weight 600 then returns Regular, and SetFontAxisValues
+    // on that face is ignored. Prefer the typographic collection, and if 600
+    // still measures like 400, use Segoe UI's real semibold face.
+    // A frozen variable cut falls back to Segoe UI's static semibold file.
+    // That path must not go back through the axis factory, which is what
+    // resolved the cut to Regular in the first place.
+    if weight >= 600 && variable_weight_is_static(write, family) {
+        return build_static(write, "Segoe UI", weight, size);
+    }
+    build_format(write, family, weight, size)
+}
+
+fn variable_weight_is_static(write: &IDWriteFactory, family: &str) -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    static CHOICE: AtomicU8 = AtomicU8::new(0);
+    match CHOICE.load(Ordering::Acquire) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    let Some(semi) = build_format(write, family, 600, 12.0).ok() else {
+        CHOICE.store(2, Ordering::Release);
+        return true;
+    };
+    let Some(regular) = build_format(write, family, 400, 12.0).ok() else {
+        CHOICE.store(2, Ordering::Release);
+        return true;
+    };
+    let (semi_w, semi_face) = probe_face(write, &semi, 600);
+    let (regular_w, regular_face) = probe_face(write, &regular, 400);
+    let grown = semi_w - regular_w;
+    let frozen = grown < 0.4;
+    CHOICE.store(if frozen { 2 } else { 1 }, Ordering::Release);
+    println!(
+        "weight probe {family} 600-vs-400 = {grown:.2}px face {semi_face}/{regular_face} -> {}",
+        if frozen { "Segoe UI" } else { family }
+    );
+    if frozen {
+        if let Ok(fallback) = build_static(write, "Segoe UI", 600, 12.0) {
+            let (ink, face) = probe_face(write, &fallback, 600);
+            println!("weight fallback Segoe UI semibold ink={ink:.2}px face={face}");
+        }
+    }
+    frozen
+}
+
+fn probe_face(write: &IDWriteFactory, format: &IDWriteTextFormat, weight: i32) -> (f32, i32) {
+    let chars = wide("24m");
+    let body = &chars[..chars.len().saturating_sub(1)];
+    let Ok(layout) = (unsafe { write.CreateTextLayout(body, format, 400.0, 40.0) }) else {
+        return (0.0, 0);
+    };
+    pin_weight_layout(&layout, weight, body.len() as u32);
+    tabular(write, &layout, body.len() as u32);
+    let mut metrics = DWRITE_TEXT_METRICS::default();
+    if unsafe { layout.GetMetrics(&mut metrics) }.is_err() {
+        return (0.0, 0);
+    }
+    let ink = unsafe { layout.GetOverhangMetrics() }
+        .map(|over| metrics.width + over.left + over.right)
+        .unwrap_or(metrics.width);
+    let mut face = DWRITE_FONT_WEIGHT_NORMAL;
+    let _ = unsafe { layout.GetFontWeight(0, &mut face, None) };
+    (ink.max(0.0), face.0)
+}
+
+fn build_format(
+    write: &IDWriteFactory,
+    family: &str,
+    weight: i32,
+    size: f32,
+) -> Result<IDWriteTextFormat> {
+    let name = wide(family);
+    let locale = wide("en-us");
+    let axes = [DWRITE_FONT_AXIS_VALUE {
+        axisTag: DWRITE_FONT_AXIS_TAG_WEIGHT,
+        value: weight as f32,
+    }];
+    if let Ok(factory) = write.cast::<IDWriteFactory6>() {
+        if let Ok(collection) = unsafe {
+            factory.GetSystemFontCollection(false, DWRITE_FONT_FAMILY_MODEL_TYPOGRAPHIC)
+        } {
+            if let Ok(format) = unsafe {
+                factory.CreateTextFormat(
+                    windows::core::PCWSTR(name.as_ptr()),
+                    &collection,
+                    &axes,
+                    size.max(1.0),
+                    windows::core::PCWSTR(locale.as_ptr()),
+                )
+            } {
+                return format.cast();
+            }
+        }
+    }
+    build_static(write, family, weight, size)
+}
+
+fn build_static(
+    write: &IDWriteFactory,
+    family: &str,
+    weight: i32,
+    size: f32,
+) -> Result<IDWriteTextFormat> {
     let name = wide(family);
     let locale = wide("en-us");
     let face = if weight >= 600 {
@@ -1655,7 +1764,7 @@ fn text_format(
     } else {
         DWRITE_FONT_WEIGHT_NORMAL
     };
-    let format = match unsafe {
+    let format = unsafe {
         write.CreateTextFormat(
             windows::core::PCWSTR(name.as_ptr()),
             None::<&IDWriteFontCollection>,
@@ -1664,26 +1773,8 @@ fn text_format(
             DWRITE_FONT_STRETCH_NORMAL,
             size.max(1.0),
             windows::core::PCWSTR(locale.as_ptr()),
-        )
-    } {
-        Ok(format) => format,
-        Err(_) => {
-            let fallback = wide("Segoe UI");
-            unsafe {
-                write.CreateTextFormat(
-                    windows::core::PCWSTR(fallback.as_ptr()),
-                    None::<&IDWriteFontCollection>,
-                    face,
-                    DWRITE_FONT_STYLE_NORMAL,
-                    DWRITE_FONT_STRETCH_NORMAL,
-                    size.max(1.0),
-                    windows::core::PCWSTR(locale.as_ptr()),
-                )?
-            }
-        }
+        )?
     };
-    // Segoe UI Variable ignores CreateTextFormat's weight unless the wght axis
-    // is set. Without it, 12/600 draws as regular and the pill measures short.
     pin_weight_format(&format, weight);
     Ok(format)
 }
@@ -1729,11 +1820,21 @@ fn pin_weight_format(format: &IDWriteTextFormat, weight: i32) {
 }
 
 fn pin_weight_layout(layout: &IDWriteTextLayout, weight: i32, len: u32) {
-    let Ok(layout) = layout.cast::<IDWriteTextLayout4>() else {
+    let range = DWRITE_TEXT_RANGE {
+        startPosition: 0,
+        length: len,
+    };
+    let face = if weight >= 600 {
+        DWRITE_FONT_WEIGHT_SEMI_BOLD
+    } else {
+        DWRITE_FONT_WEIGHT_NORMAL
+    };
+    let _ = unsafe { layout.SetFontWeight(face, range) };
+    let Ok(variable) = layout.cast::<IDWriteTextLayout4>() else {
         return;
     };
     let weight = weight as f32;
-    let count = unsafe { layout.GetFontAxisValueCount(0) } as usize;
+    let count = unsafe { variable.GetFontAxisValueCount(0) } as usize;
     let axes = if count == 0 {
         axes_with_weight(&[], weight)
     } else {
@@ -1744,20 +1845,13 @@ fn pin_weight_layout(layout: &IDWriteTextLayout, weight: i32, len: u32) {
             };
             count
         ];
-        if unsafe { layout.GetFontAxisValues(0, &mut current, None) }.is_err() {
-            return;
+        if unsafe { variable.GetFontAxisValues(0, &mut current, None) }.is_err() {
+            axes_with_weight(&[], weight)
+        } else {
+            axes_with_weight(&current, weight)
         }
-        axes_with_weight(&current, weight)
     };
-    let _ = unsafe {
-        layout.SetFontAxisValues(
-            &axes,
-            DWRITE_TEXT_RANGE {
-                startPosition: 0,
-                length: len,
-            },
-        )
-    };
+    let _ = unsafe { variable.SetFontAxisValues(&axes, range) };
 }
 
 fn brush_alpha(
