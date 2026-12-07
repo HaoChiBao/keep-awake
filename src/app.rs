@@ -924,6 +924,23 @@ impl App {
     }
 
     fn start_panel(&mut self, timeline: panel::Timeline) {
+        if let Some(anim) = self.panel_anim.as_mut() {
+            let fresh = qpc_ms(self.qpc_freq) - anim.started_ms < 20.0;
+            let tint_only = timeline.tracks.iter().all(|track| {
+                matches!(track.slot, panel::Slot::Hover | panel::Slot::Press)
+            });
+            let shaping = anim.timeline.tracks.iter().any(|track| {
+                matches!(
+                    track.slot,
+                    panel::Slot::Reveal | panel::Slot::OpenW | panel::Slot::OpenH
+                )
+            });
+            if fresh && tint_only && shaping && !timeline.tracks.is_empty() {
+                anim.timeline.duration = anim.timeline.duration.max(timeline.duration);
+                anim.timeline.tracks.extend(timeline.tracks);
+                return;
+            }
+        }
         self.panel_anim = Some(PanelAnim {
             origin: self.panel,
             timeline,

@@ -68,6 +68,7 @@ pub struct Model {
     warned: bool,
     pressed: Control,
     hot: Control,
+    intent_armed: bool,
     origin_x: i32,
     origin_y: i32,
     scale: f32,
@@ -93,6 +94,7 @@ impl Model {
             warned: false,
             pressed: Control::None,
             hot: Control::None,
+            intent_armed: false,
             origin_x: 0,
             origin_y: 0,
             scale: 1.0,
@@ -212,6 +214,9 @@ impl Model {
                 );
             }
         }
+        if shape != Shape::Hidden {
+            self.arm(TIMER_WATCH, 50);
+        }
     }
 
     pub fn raise(&self) {
@@ -232,12 +237,21 @@ impl Model {
     }
 
     pub fn cursor_in_pill(&self) -> bool {
+        let (x, y) = self.cursor_dip();
+        panel::hit_pill(x, y, self.pill_w)
+    }
+
+    fn cursor_dip(&self) -> (f32, f32) {
         let mut pt = POINT::default();
         unsafe {
             let _ = GetCursorPos(&mut pt);
         }
-        let (x, y) = self.to_dip(pt.x, pt.y);
-        panel::hit_pill(x, y, self.pill_w)
+        self.to_dip(pt.x, pt.y)
+    }
+
+    fn cursor_inside(&self) -> bool {
+        let (x, y) = self.cursor_dip();
+        self.contains(x, y)
     }
 
     pub fn install_hook(&mut self) {
@@ -278,13 +292,13 @@ impl Model {
         self.kill(TIMER_INTENT);
         self.kill(TIMER_HIDE);
         if self.shape == Shape::Rest && self.cursor_in && self.reveal <= 0.001 && !self.warned {
-            self.arm(TIMER_INTENT, 80);
+            self.arm_intent();
         } else if self.shape == Shape::Pill
             && !self.cursor_in
             && self.reveal_target == 1
             && !self.warned
         {
-            self.arm(TIMER_HIDE, 400);
+            self.arm(TIMER_HIDE, 50);
         }
         if self.cursor_in && self.shape == Shape::Pill {
             self.arm(TIMER_WATCH, 500);
@@ -353,7 +367,29 @@ impl Model {
         self.to_dip(screen.x, screen.y)
     }
 
-    fn arm(&self, id: usize, ms: u32) {
+    fn arm_intent(&mut self) {
+        self.intent_armed = true;
+        self.arm(TIMER_INTENT, 1);
+    }
+
+    fn begin_reveal(&mut self, emit: &mut dyn FnMut(Event)) {
+        self.kill(TIMER_INTENT);
+        if self.warned || self.shape != Shape::Rest || self.reveal > 0.001 {
+            return;
+        }
+        let (x, y) = self.cursor_dip();
+        if !panel::hit_rest(x, y) {
+            return;
+        }
+        self.reveal_target = 1;
+        self.shape = Shape::Pill;
+        self.repaint();
+        emit(Event::RevealIn);
+        emit(Event::Hover(true));
+        self.arm(TIMER_WATCH, 50);
+    }
+
+    fn arm(&mut self, id: usize, ms: u32) {
         if self.hwnd.0.is_null() {
             return;
         }
@@ -362,7 +398,10 @@ impl Model {
         }
     }
 
-    fn kill(&self, id: usize) {
+    fn kill(&mut self, id: usize) {
+        if id == TIMER_INTENT {
+            self.intent_armed = false;
+        }
         if self.hwnd.0.is_null() {
             return;
         }
@@ -402,7 +441,7 @@ impl Model {
                 emit(Event::RevealIn);
             }
         } else {
-            self.arm(TIMER_INTENT, 80);
+            self.begin_reveal(emit);
         }
     }
 
@@ -552,6 +591,12 @@ fn dispatch(
             if !model.cursor_in {
                 model.cursor_in = true;
                 model.on_enter(emit);
+            } else if model.shape == Shape::Rest
+                && model.reveal <= 0.001
+                && !model.warned
+                && panel::hit_rest(x, y)
+            {
+                model.begin_reveal(emit);
             }
             if model.shape == Shape::Panel {
                 let hot = model.hit_id(x, y);
@@ -567,9 +612,14 @@ fn dispatch(
         }
         WM_MOUSELEAVE => {
             model.tracking = false;
+            // Layered hit windows get WM_MOUSELEAVE while the cursor is still
+            // inside the alpha mask. Acting on that cancels the hover timer
+            // and collapses the pill immediately.
+            if model.cursor_inside() {
+                return Some(LRESULT(0));
+            }
             model.cursor_in = false;
             model.kill(TIMER_INTENT);
-            model.kill(TIMER_WATCH);
             if model.shape == Shape::Pill {
                 emit(Event::Hover(false));
             }
@@ -577,7 +627,7 @@ fn dispatch(
                 model.hot = Control::None;
                 emit(Event::Hot);
             } else if model.shape == Shape::Pill && model.reveal_target == 1 && !model.warned {
-                model.arm(TIMER_HIDE, 400);
+                model.arm(TIMER_HIDE, 50);
             }
             Some(LRESULT(0))
         }
@@ -624,22 +674,7 @@ fn dispatch(
         }
         WM_TIMER => {
             match wparam.0 {
-                TIMER_INTENT => {
-                    model.kill(TIMER_INTENT);
-                    let mut pt = POINT::default();
-                    unsafe {
-                        let _ = GetCursorPos(&mut pt);
-                    }
-                    let (x, y) = model.to_dip(pt.x, pt.y);
-                    if panel::hit_rest(x, y) {
-                        model.reveal_target = 1;
-                        model.shape = Shape::Pill;
-                        model.repaint();
-                        emit(Event::RevealIn);
-                        emit(Event::Hover(true));
-                        model.arm(TIMER_WATCH, 500);
-                    }
-                }
+                TIMER_INTENT => model.begin_reveal(emit),
                 TIMER_HIDE => {
                     model.kill(TIMER_HIDE);
                     if !model.cursor_in_pill() {
@@ -648,16 +683,27 @@ fn dispatch(
                     }
                 }
                 TIMER_WATCH => {
-                    if model.shape != Shape::Pill || !model.cursor_in {
+                    if model.shape == Shape::Hidden {
                         model.kill(TIMER_WATCH);
-                    } else if !model.cursor_in_pill() {
-                        model.cursor_in = false;
-                        model.tracking = false;
-                        model.kill(TIMER_WATCH);
-                        emit(Event::Hover(false));
-                        if model.reveal_target == 1 && !model.warned {
-                            model.arm(TIMER_HIDE, 400);
+                    } else {
+                        let inside = model.cursor_inside();
+                        if inside && !model.cursor_in {
+                            model.cursor_in = true;
+                            model.on_enter(emit);
+                        } else if !inside && model.cursor_in {
+                            model.cursor_in = false;
+                            model.tracking = false;
+                            model.kill(TIMER_INTENT);
+                            if model.shape == Shape::Pill {
+                                emit(Event::Hover(false));
+                                if model.reveal_target == 1 && !model.warned {
+                                    model.arm(TIMER_HIDE, 50);
+                                }
+                            }
+                        } else if inside && model.shape == Shape::Rest {
+                            model.begin_reveal(emit);
                         }
+                        model.arm(TIMER_WATCH, 50);
                     }
                 }
                 _ => {}
