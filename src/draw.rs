@@ -19,7 +19,8 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_FEATURE_LEVEL_DEFAULT, D2D1_LAYER_OPTIONS_NONE, D2D1_LAYER_PARAMETERS,
     D2D1_LINE_JOIN_ROUND, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
     D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
-    D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+    D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_SWEEP_DIRECTION_CLOCKWISE,
+    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteFontCollection, IDWriteTextFormat,
@@ -36,8 +37,10 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{UpdateLayeredWindow, ULW_ALPHA};
 
+use crate::panel::{self, Control, Panel};
 use crate::scene::{Color, Geometry, MarkKind, ProgressKind, Values};
 use crate::text::wide;
+use crate::tween::lerp;
 
 pub struct Frame {
     pub values: Values,
@@ -47,7 +50,18 @@ pub struct Frame {
     pub hc_text: Color,
     pub hc_gray: Color,
     pub hc_highlight: Color,
+    pub hc_highlight_text: Color,
     pub label: Option<String>,
+    pub panel: Panel,
+    pub text_dip: f32,
+    pub primary: String,
+    pub secondary: String,
+    pub warn_text: bool,
+    pub selected: Control,
+    pub hot: Control,
+    pub pressed: Control,
+    pub focus: Control,
+    pub focus_visible: bool,
     pub dpi: f32,
     pub origin_x: i32,
     pub origin_y: i32,
@@ -89,6 +103,42 @@ impl Renderer {
             px_w: 0,
             px_h: 0,
         })
+    }
+
+    pub fn text_dip(&self, text: &str, size_dip: f32, weight: i32, dpi: f32) -> f32 {
+        let scale = if dpi > 0.0 { dpi / 96.0 } else { 1.0 };
+        let Ok(format) = text_format(&self.write, "Segoe UI Variable Text", weight, size_dip * scale)
+        else {
+            return size_dip * 0.6 * text.chars().count() as f32;
+        };
+        let chars = wide(text);
+        let body = &chars[..chars.len().saturating_sub(1)];
+        let Ok(layout) = (unsafe {
+            self.write
+                .CreateTextLayout(body, &format, 800.0 * scale, 40.0 * scale)
+        }) else {
+            return size_dip * 0.6 * text.chars().count() as f32;
+        };
+        if let Ok(typo) = unsafe { self.write.CreateTypography() } {
+            unsafe {
+                let _ = typo.AddFontFeature(DWRITE_FONT_FEATURE {
+                    nameTag: DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
+                    parameter: 1,
+                });
+                let _ = layout.SetTypography(
+                    &typo,
+                    DWRITE_TEXT_RANGE {
+                        startPosition: 0,
+                        length: body.len() as u32,
+                    },
+                );
+            }
+        }
+        let mut metrics = DWRITE_TEXT_METRICS::default();
+        if unsafe { layout.GetMetrics(&mut metrics) }.is_err() {
+            return size_dip * 0.6 * text.chars().count() as f32;
+        }
+        metrics.width / scale
     }
 
     pub fn paint(&mut self, hwnd: HWND, geometry: &Geometry, frame: &Frame) -> Result<()> {
@@ -235,6 +285,9 @@ fn paint_frame(
     } else {
         1.0
     };
+    if geometry.expand {
+        return paint_expand(target, factory, write, stroke, geometry, frame, scale);
+    }
     let values = &frame.values;
     let theme = geometry.theme(frame.light);
     let (surface, hairline, text, accent, warn, track) = if frame.high_contrast {
@@ -364,6 +417,540 @@ fn paint_frame(
         target.SetTransform(&identity());
     }
     Ok(())
+}
+
+fn paint_expand(
+    target: &ID2D1DCRenderTarget,
+    factory: &ID2D1Factory,
+    write: &IDWriteFactory,
+    stroke: &ID2D1StrokeStyle,
+    geometry: &Geometry,
+    frame: &Frame,
+    scale: f32,
+) -> Result<()> {
+    let values = &frame.values;
+    let theme = geometry.theme(frame.light);
+    let panel = &frame.panel;
+    let (surface, hairline, text, accent, warn, track) = if frame.high_contrast {
+        (
+            frame.hc_window,
+            frame.hc_text,
+            frame.hc_text,
+            frame.hc_text,
+            frame.hc_highlight,
+            frame.hc_gray,
+        )
+    } else {
+        (
+            theme.surface,
+            theme.hairline,
+            theme.text,
+            theme.accent,
+            theme.warn,
+            theme.track,
+        )
+    };
+    let opacity = values.pill_opacity.clamp(0.0, 1.0);
+    if opacity <= 0.001 && panel.reveal <= 0.001 && panel.open_w <= 0.001 && panel.ghost <= 0.001
+    {
+        return Ok(());
+    }
+    let r = panel.reveal.max(values.expand).clamp(0.0, 1.0);
+    let pill_w = panel::pill_width(frame.text_dip);
+    let settled = (r <= 0.001 || r >= 0.999) && (panel.open_w <= 0.001 || panel.open_w >= 0.999);
+    let mut shape = panel::container(r, pill_w, panel.open_w, panel.open_h);
+    if settled {
+        shape.x = snap(shape.x, scale) / scale;
+        shape.y = snap(shape.y, scale) / scale;
+        shape.w = snap(shape.w, scale) / scale;
+        shape.h = snap(shape.h, scale) / scale;
+    }
+    let hover_surface = if frame.light {
+        Color::from_bytes(240, 240, 240, 0.97)
+    } else {
+        Color::from_bytes(48, 48, 48, 0.92)
+    };
+    let hover_line = if frame.light {
+        Color { r: 0.0, g: 0.0, b: 0.0, a: 0.22 }
+    } else {
+        Color { r: 1.0, g: 1.0, b: 1.0, a: 0.20 }
+    };
+    let tint = if frame.high_contrast {
+        0.0
+    } else {
+        panel.hover * (1.0 - panel.surface)
+    };
+    let fill_color = surface.lerp(hover_surface, tint);
+    let line_color = hairline.lerp(hover_line, tint);
+    let cx = snap(panel::DISC_CX, scale);
+    let cy = snap(panel::DISC_CY, scale);
+    unsafe {
+        target.SetTransform(&scale_about(cx, cy, panel.press));
+    }
+    let x0 = snap(shape.x, scale);
+    let y0 = snap(shape.y, scale);
+    let x1 = snap(shape.x + shape.w, scale);
+    let y1 = snap(shape.y + shape.h, scale);
+    if !frame.high_contrast {
+        if let Some(bitmap) = shadow_bitmap(
+            target, x0, y0, x1, y1, frame.px_w, frame.px_h, scale, theme, opacity,
+        )? {
+            let dest = D2D_RECT_F {
+                left: 0.0,
+                top: 0.0,
+                right: frame.px_w as f32,
+                bottom: frame.px_h as f32,
+            };
+            unsafe {
+                target.DrawBitmap(
+                    &bitmap,
+                    Some(&dest),
+                    opacity,
+                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                    None,
+                );
+            }
+        }
+    }
+    let radius = snap(shape.r, scale);
+    fill_round(target, x0, y0, x1, y1, radius, fill_color, opacity.max(panel.surface))?;
+    stroke_round(target, x0, y0, x1, y1, radius, line_color, opacity, scale, frame.high_contrast)?;
+    if panel.ghost > 0.001 && panel.open_w < 0.999 {
+        let full = panel::panel_rect();
+        fill_round(
+            target,
+            snap(full.x, scale),
+            snap(full.y, scale),
+            snap(full.x + full.w, scale),
+            snap(full.y + full.h, scale),
+            snap(full.r, scale),
+            surface,
+            panel.ghost * opacity,
+        )?;
+    }
+    let clip = if panel.ghost > 0.5 {
+        panel::panel_rect()
+    } else {
+        shape
+    };
+    clip_round(
+        target,
+        factory,
+        snap(clip.x, scale),
+        snap(clip.y, scale),
+        snap(clip.x + clip.w, scale),
+        snap(clip.y + clip.h, scale),
+        snap(clip.r, scale),
+        |target| paint_expand_content(target, write, geometry, frame, scale, text, accent, warn),
+    )?;
+    unsafe {
+        target.SetTransform(&identity());
+    }
+    let ink = accent.lerp(warn, values.accent_mix);
+    let mark = solid_brush(target, ink, opacity)?;
+    let mark_scale = values.pill_scale * lerp(panel::REST / panel::MARK, 1.0, r) * panel.press;
+    let ox = snap(geometry.offset_x, scale);
+    let oy = snap(geometry.offset_y, scale);
+    unsafe {
+        target.SetTransform(&mul(translate(ox, oy), scale_about(cx, cy, mark_scale)));
+    }
+    if geometry.progress == ProgressKind::Ring && geometry.mark == MarkKind::Sunrise {
+        draw_ring(
+            target, factory, geometry, values, &mark, stroke, track, scale, opacity,
+        )?;
+    }
+    if geometry.mark == MarkKind::Sunrise {
+        draw_sunrise(
+            target, factory, geometry, values, &mark, stroke, scale, opacity,
+        )?;
+    }
+    unsafe {
+        target.SetTransform(&identity());
+    }
+    if frame.focus_visible && frame.focus == Control::Mark {
+        let ring = solid_brush(target, accent, opacity)?;
+        let radius = snap(16.0, scale);
+        unsafe {
+            target.DrawEllipse(&ellipse(cx, cy, radius), &ring, snap(2.0, scale).max(1.0), None);
+        }
+    }
+    Ok(())
+}
+
+fn paint_expand_content(
+    target: &ID2D1DCRenderTarget,
+    write: &IDWriteFactory,
+    _geometry: &Geometry,
+    frame: &Frame,
+    scale: f32,
+    text: Color,
+    accent: Color,
+    warn: Color,
+) -> Result<()> {
+    let panel = &frame.panel;
+    let values = &frame.values;
+    let pill = panel::pill_rect(panel.reveal.max(values.expand), panel::pill_width(frame.text_dip));
+    let room = panel::label_room(pill, frame.text_dip);
+    let shown = values.label_opacity.max(panel.label) * panel.pill_label * room;
+    if shown > 0.01 {
+        if let Some(label) = frame.label.as_deref() {
+            let color = if frame.warn_text { warn } else { text };
+            let brush = solid_brush(target, color, shown * values.pill_opacity.max(0.001))?;
+            let size = panel::label_size(label);
+            let width = frame.text_dip * scale;
+            let slide = (1.0 - shown) * snap(4.0, scale);
+            let right = snap(panel::footer_x(), scale) + slide;
+            place_text(target, write, label, size, 600, scale, right - width, snap(pill.y + pill.h * 0.5, scale), &brush, true)?;
+        }
+    }
+    if panel.content <= 0.01 {
+        return Ok(());
+    }
+    let content = panel.content * values.pill_opacity.max(panel.ghost);
+    for (index, control) in panel::timers().into_iter().enumerate() {
+        let item = panel::item_rect(index as u32);
+        let mut fill = Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 };
+        if frame.selected == control {
+            fill = accent;
+        } else if frame.hot == control {
+            fill = if frame.light {
+                Color { r: 0.0, g: 0.0, b: 0.0, a: 0.05 }
+            } else {
+                Color { r: 1.0, g: 1.0, b: 1.0, a: 0.07 }
+            };
+        }
+        if fill.a > 0.0 || frame.selected == control {
+            fill_round(
+                target,
+                snap(item.x, scale),
+                snap(item.y, scale),
+                snap(item.x + item.w, scale),
+                snap(item.y + item.h, scale),
+                snap(item.r, scale),
+                fill,
+                content,
+            )?;
+        }
+        let label = match control {
+            Control::M15 => "15m",
+            Control::M30 => "30m",
+            Control::M60 => "1h",
+            Control::Inf => "∞",
+            _ => "",
+        };
+        let ink = if frame.selected == control && frame.high_contrast {
+            frame.hc_highlight_text
+        } else if frame.selected == control {
+            if frame.light {
+                Color::from_bytes(255, 255, 255, 1.0)
+            } else {
+                Color::from_bytes(0, 0, 0, 1.0)
+            }
+        } else {
+            text
+        };
+        let brush = solid_brush(target, ink, content)?;
+        let press = if frame.pressed == control { 0.96 } else { 1.0 };
+        let mid_x = snap(item.x + item.w * 0.5, scale);
+        let mid_y = snap(item.y + item.h * 0.5, scale);
+        unsafe {
+            target.SetTransform(&mul(
+                scale_about(mid_x, mid_y, press),
+                scale_about(snap(panel::DISC_CX, scale), snap(panel::DISC_CY, scale), panel.press),
+            ));
+        }
+        place_text(target, write, label, 12.0, 600, scale, mid_x, mid_y, &brush, false)?;
+        unsafe {
+            target.SetTransform(&scale_about(
+                snap(panel::DISC_CX, scale),
+                snap(panel::DISC_CY, scale),
+                panel.press,
+            ));
+        }
+        if frame.focus_visible && frame.focus == control {
+            let ring = solid_brush(target, accent, content)?;
+            stroke_round(
+                target,
+                snap(item.x - 1.0, scale),
+                snap(item.y - 1.0, scale),
+                snap(item.x + item.w + 1.0, scale),
+                snap(item.y + item.h + 1.0, scale),
+                snap(item.r + 1.0, scale),
+                accent,
+                content,
+                scale,
+                true,
+            )?;
+            let _ = ring;
+        }
+    }
+    let off = panel::off_rect();
+    let off_fill = if frame.pressed == Control::Off {
+        if frame.light { 0.12 } else { 0.16 }
+    } else if frame.hot == Control::Off {
+        if frame.light { 0.09 } else { 0.12 }
+    } else if frame.light {
+        0.06
+    } else {
+        0.08
+    };
+    let off_color = if frame.light {
+        Color { r: 0.0, g: 0.0, b: 0.0, a: off_fill }
+    } else {
+        Color { r: 1.0, g: 1.0, b: 1.0, a: off_fill }
+    };
+    fill_round(
+        target,
+        snap(off.x, scale),
+        snap(off.y, scale),
+        snap(off.x + off.w, scale),
+        snap(off.y + off.h, scale),
+        snap(off.r, scale),
+        off_color,
+        content,
+    )?;
+    let off_ink = solid_brush(target, text, content)?;
+    place_text(
+        target,
+        write,
+        "Turn off",
+        12.0,
+        600,
+        scale,
+        snap(off.x + off.w * 0.5, scale),
+        snap(off.y + off.h * 0.5, scale),
+        &off_ink,
+        false,
+    )?;
+    if frame.focus_visible && frame.focus == Control::Off {
+        stroke_round(
+            target,
+            snap(off.x - 2.0, scale),
+            snap(off.y - 2.0, scale),
+            snap(off.x + off.w + 2.0, scale),
+            snap(off.y + off.h + 2.0, scale),
+            snap(off.r + 2.0, scale),
+            accent,
+            content,
+            scale,
+            true,
+        )?;
+    }
+    let primary_size = if frame.primary == "∞" { 15.0 } else { 13.0 };
+    let primary_color = if frame.warn_text { warn } else { text };
+    let primary = solid_brush(target, primary_color, content)?;
+    let secondary = solid_brush(target, text, content * 0.72)?;
+    let primary_w = measure_layout(write, &frame.primary, primary_size, 600, scale);
+    let secondary_w = measure_layout(write, &frame.secondary, 12.0, 400, scale);
+    let right = snap(panel::footer_x(), scale);
+    let y = snap(panel::panel_rect().y + 58.0, scale);
+    let secondary_right = right;
+    let primary_right = secondary_right - secondary_w - snap(5.0, scale);
+    place_text(
+        target,
+        write,
+        &frame.primary,
+        primary_size,
+        600,
+        scale,
+        primary_right - primary_w,
+        y,
+        &primary,
+        true,
+    )?;
+    place_text(
+        target,
+        write,
+        &frame.secondary,
+        12.0,
+        400,
+        scale,
+        secondary_right - secondary_w,
+        y,
+        &secondary,
+        true,
+    )?;
+    let _ = primary_w;
+    Ok(())
+}
+
+fn fill_round(
+    target: &ID2D1DCRenderTarget,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    radius: f32,
+    color: Color,
+    alpha: f32,
+) -> Result<()> {
+    if alpha <= 0.001 {
+        return Ok(());
+    }
+    let brush = solid_brush(target, color, alpha)?;
+    let shape = D2D1_ROUNDED_RECT {
+        rect: rect(x0, y0, x1, y1),
+        radiusX: radius,
+        radiusY: radius,
+    };
+    unsafe {
+        target.FillRoundedRectangle(&shape, &brush);
+    }
+    Ok(())
+}
+
+fn stroke_round(
+    target: &ID2D1DCRenderTarget,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    radius: f32,
+    color: Color,
+    alpha: f32,
+    scale: f32,
+    strong: bool,
+) -> Result<()> {
+    let brush = solid_brush(target, color, alpha)?;
+    let hair = if strong { snap(2.0, scale).max(1.0) } else { 1.0 };
+    let shape = D2D1_ROUNDED_RECT {
+        rect: rect(x0 + hair * 0.5, y0 + hair * 0.5, x1 - hair * 0.5, y1 - hair * 0.5),
+        radiusX: (radius - hair * 0.5).max(0.0),
+        radiusY: (radius - hair * 0.5).max(0.0),
+    };
+    unsafe {
+        target.DrawRoundedRectangle(&shape, &brush, hair, None);
+    }
+    Ok(())
+}
+
+fn clip_round(
+    target: &ID2D1DCRenderTarget,
+    factory: &ID2D1Factory,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    radius: f32,
+    draw: impl FnOnce(&ID2D1DCRenderTarget) -> Result<()>,
+) -> Result<()> {
+    let geo = rounded_path(factory, x0, y0, x1, y1, radius)?;
+    let mask: ID2D1Geometry = geo.cast()?;
+    let params = D2D1_LAYER_PARAMETERS {
+        contentBounds: rect(x0, y0, x1, y1),
+        geometricMask: ManuallyDrop::new(Some(mask)),
+        maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+        maskTransform: identity(),
+        opacity: 1.0,
+        opacityBrush: ManuallyDrop::new(None),
+        layerOptions: D2D1_LAYER_OPTIONS_NONE,
+    };
+    unsafe {
+        target.PushLayer(&params, None::<&ID2D1Layer>);
+    }
+    let drawn = draw(target);
+    unsafe {
+        target.PopLayer();
+    }
+    drop(ManuallyDrop::into_inner(params.geometricMask));
+    drop(ManuallyDrop::into_inner(params.opacityBrush));
+    drawn
+}
+
+fn place_text(
+    target: &ID2D1DCRenderTarget,
+    write: &IDWriteFactory,
+    text: &str,
+    size_dip: f32,
+    weight: i32,
+    scale: f32,
+    x: f32,
+    y: f32,
+    brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+    leading: bool,
+) -> Result<()> {
+    let format = text_format(write, "Segoe UI Variable Text", weight, size_dip * scale)?;
+    unsafe {
+        format.SetTextAlignment(if leading {
+            DWRITE_TEXT_ALIGNMENT_LEADING
+        } else {
+            DWRITE_TEXT_ALIGNMENT_CENTER
+        })?;
+        format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+    }
+    let chars = wide(text);
+    let body = &chars[..chars.len().saturating_sub(1)];
+    let layout = unsafe { write.CreateTextLayout(body, &format, 400.0 * scale, 40.0 * scale)? };
+    tabular(write, &layout, body.len() as u32);
+    let mut metrics = DWRITE_TEXT_METRICS::default();
+    unsafe { layout.GetMetrics(&mut metrics)? };
+    let origin = if leading {
+        point(x, y - metrics.height * 0.5)
+    } else {
+        point(x - metrics.width * 0.5, y - metrics.height * 0.5)
+    };
+    unsafe {
+        target.DrawTextLayout(origin, &layout, brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
+    }
+    Ok(())
+}
+
+fn measure_layout(write: &IDWriteFactory, text: &str, size_dip: f32, weight: i32, scale: f32) -> f32 {
+    let Ok(format) = text_format(write, "Segoe UI Variable Text", weight, size_dip * scale) else {
+        return 0.0;
+    };
+    let chars = wide(text);
+    let body = &chars[..chars.len().saturating_sub(1)];
+    let Ok(layout) = (unsafe { write.CreateTextLayout(body, &format, 400.0 * scale, 40.0 * scale) })
+    else {
+        return 0.0;
+    };
+    tabular(write, &layout, body.len() as u32);
+    let mut metrics = DWRITE_TEXT_METRICS::default();
+    if unsafe { layout.GetMetrics(&mut metrics) }.is_err() {
+        return 0.0;
+    }
+    metrics.width
+}
+
+fn tabular(write: &IDWriteFactory, layout: &windows::Win32::Graphics::DirectWrite::IDWriteTextLayout, len: u32) {
+    if let Ok(typo) = unsafe { write.CreateTypography() } {
+        unsafe {
+            let _ = typo.AddFontFeature(DWRITE_FONT_FEATURE {
+                nameTag: DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
+                parameter: 1,
+            });
+            let _ = layout.SetTypography(
+                &typo,
+                DWRITE_TEXT_RANGE {
+                    startPosition: 0,
+                    length: len,
+                },
+            );
+        }
+    }
+}
+
+fn translate(x: f32, y: f32) -> Matrix3x2 {
+    Matrix3x2 {
+        M11: 1.0,
+        M12: 0.0,
+        M21: 0.0,
+        M22: 1.0,
+        M31: x,
+        M32: y,
+    }
+}
+
+fn mul(a: Matrix3x2, b: Matrix3x2) -> Matrix3x2 {
+    Matrix3x2 {
+        M11: a.M11 * b.M11 + a.M12 * b.M21,
+        M12: a.M11 * b.M12 + a.M12 * b.M22,
+        M21: a.M21 * b.M11 + a.M22 * b.M21,
+        M22: a.M21 * b.M12 + a.M22 * b.M22,
+        M31: a.M31 * b.M11 + a.M32 * b.M21 + b.M31,
+        M32: a.M31 * b.M12 + a.M32 * b.M22 + b.M32,
+    }
 }
 
 fn draw_label(
@@ -519,7 +1106,9 @@ fn draw_ring(
     let cy = snap(sun.disc_y, scale);
     let radius = snap(geometry.ring.radius, scale);
     let width = snap(geometry.ring.stroke, scale).max(1.0);
-    let track_brush = solid_brush(target, track, opacity * values.progress_alpha)?;
+    let alpha = opacity * values.progress_alpha;
+    let track_brush = solid_brush(target, track, alpha)?;
+    let arc = brush_alpha(target, brush, alpha)?;
     unsafe {
         target.DrawEllipse(&ellipse(cx, cy, radius), &track_brush, width, stroke);
     }
@@ -528,7 +1117,7 @@ fn draw_ring(
     }
     if values.progress >= 0.9995 {
         unsafe {
-            target.DrawEllipse(&ellipse(cx, cy, radius), brush, width, stroke);
+            target.DrawEllipse(&ellipse(cx, cy, radius), &arc, width, stroke);
         }
         return Ok(());
     }
@@ -555,7 +1144,7 @@ fn draw_ring(
         });
         sink.EndFigure(D2D1_FIGURE_END_OPEN);
         sink.Close()?;
-        target.DrawGeometry(&geo, brush, width, stroke);
+        target.DrawGeometry(&geo, &arc, width, stroke);
     }
     Ok(())
 }

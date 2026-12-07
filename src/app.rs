@@ -4,10 +4,21 @@ use std::time::{Duration, Instant};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::BOOL;
 use windows::Win32::Foundation::{
-    ERROR_CLASS_ALREADY_EXISTS, HINSTANCE, HWND, LPARAM, LRESULT, WIN32_ERROR, WPARAM,
+    ERROR_CLASS_ALREADY_EXISTS, FILETIME, HINSTANCE, HWND, LPARAM, LRESULT, SYSTEMTIME,
+    WIN32_ERROR, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
-    GetSysColor, COLOR_GRAYTEXT, COLOR_HIGHLIGHT, COLOR_WINDOW, COLOR_WINDOWTEXT,
+    GetSysColor, COLOR_GRAYTEXT, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_WINDOW,
+    COLOR_WINDOWTEXT,
+};
+use windows::Win32::Globalization::{GetTimeFormatEx, TIME_NOSECONDS};
+use windows::Win32::System::RemoteDesktop::{
+    WTSRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION,
+};
+use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, SetFocus, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_RETURN, VK_RIGHT,
+    VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
@@ -16,8 +27,9 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetMessageW,
-    GetWindowLongPtrW, IsDialogMessageW, PostMessageW, PostQuitMessage, RegisterClassExW,
-    RegisterWindowMessageW, SetWindowLongPtrW, CREATESTRUCTW, GWLP_USERDATA, MSG, SM_CXSMICON,
+    GetForegroundWindow, GetWindowLongPtrW, IsDialogMessageW, IsWindow, PostMessageW,
+    PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow,
+    SetWindowLongPtrW, CREATESTRUCTW, GWLP_USERDATA, MSG, SM_CXSMICON,
     SPI_GETCLIENTAREAANIMATION, SPI_GETHIGHCONTRAST, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_CLOSE,
     WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION,
     WM_HOTKEY, WM_NCCREATE, WM_SETTINGCHANGE, WM_SYSCOLORCHANGE, WM_TIMER, WNDCLASSEXW,
@@ -25,10 +37,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::draw::{Frame, Renderer};
+use crate::hit::{self, Event as HitEvent};
 use crate::hotkey::{self, Hotkey};
 use crate::overlay::{self, Overlay};
+use crate::panel::{self, Control, Panel};
 use crate::power;
-use crate::scene::{self, label_text, play, retarget_progress, Geometry, Timeline, Values};
+use crate::scene::{
+    self, play, retarget_progress, Endpoint, Geometry, Timeline, Track, ValueId, Values,
+};
 use crate::settings::{self, menu_status, tooltip, Mode, Settings};
 use crate::setup::{self, FormResult, SetupState};
 use crate::tray::{self, MenuModel, Tray, WM_TRAY};
@@ -37,6 +53,9 @@ static READY: AtomicBool = AtomicBool::new(false);
 const TIMER_ANIM: usize = 1;
 const TIMER_MINUTE: usize = 2;
 const TIMER_EXPIRE: usize = 3;
+const TIMER_DWELL: usize = 4;
+const WM_WTSSESSION_CHANGE: u32 = 0x2B1;
+const WTS_SESSION_LOCK: usize = 7;
 const NIN_SELECT: u32 = 1024;
 const NIN_KEYSELECT: u32 = 1025;
 const WM_SHOW_SETUP: u32 = 0x8000 + 8;
@@ -57,7 +76,13 @@ struct Anim {
     then_warn: bool,
 }
 
-struct App {
+struct PanelAnim {
+    origin: Panel,
+    timeline: panel::Timeline,
+    started: Instant,
+}
+
+pub(crate) struct App {
     settings: Settings,
     geometry: Geometry,
     hwnd: HWND,
@@ -72,6 +97,13 @@ struct App {
     apps_light: bool,
     system_light: bool,
     overlay: Option<Overlay>,
+    pub(crate) hit: hit::Model,
+    panel: Panel,
+    panel_anim: Option<PanelAnim>,
+    focus: Control,
+    focus_visible: bool,
+    keys_seen: bool,
+    prev_focus: HWND,
     tray: Option<Tray>,
     renderer: Option<Renderer>,
     shut: bool,
@@ -83,7 +115,7 @@ pub fn run() -> Result<(), String> {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
     let instance = module_instance().map_err(|err| err.to_string())?;
-    if already_running() {
+    let Some(_mutex) = try_primary() else {
         for _ in 0..20 {
             let hwnd = unsafe { FindWindowW(w!("StimAwake"), PCWSTR::null()).unwrap_or_default() };
             if !hwnd.0.is_null() {
@@ -95,8 +127,7 @@ pub fn run() -> Result<(), String> {
             std::thread::sleep(Duration::from_millis(50));
         }
         return Ok(());
-    }
-    let _mutex = hold_mutex();
+    };
     let settings = settings::load();
     settings::self_heal_run();
     let geometry = scene::shipped()?;
@@ -117,6 +148,13 @@ pub fn run() -> Result<(), String> {
         apps_light,
         system_light,
         overlay: None,
+        hit: hit::Model::empty(),
+        panel: Panel::default(),
+        panel_anim: None,
+        focus: Control::M15,
+        focus_visible: false,
+        keys_seen: false,
+        prev_focus: HWND::default(),
         tray: None,
         renderer: None,
         shut: false,
@@ -135,7 +173,7 @@ pub fn run() -> Result<(), String> {
     }
     READY.store(true, Ordering::Release);
     if !app.settings.setup_completed {
-        app.open_setup(false);
+        app.open_setup();
         let hwnd = app
             .setup
             .as_ref()
@@ -180,22 +218,19 @@ impl Drop for MutexHold {
     }
 }
 
-fn hold_mutex() -> MutexHold {
+fn try_primary() -> Option<MutexHold> {
     let name = crate::text::wide("Local\\StimAwake");
-    MutexHold(unsafe { CreateMutexW(std::ptr::null_mut(), 1, name.as_ptr()) })
-}
-
-fn already_running() -> bool {
-    let name = crate::text::wide("Local\\StimAwake");
-    unsafe {
-        let handle = CreateMutexW(std::ptr::null_mut(), 0, name.as_ptr());
-        if handle.is_null() {
-            return false;
-        }
-        let exists = GetLastError() == 183;
-        CloseHandle(handle);
-        exists
+    let handle = unsafe { CreateMutexW(std::ptr::null_mut(), 1, name.as_ptr()) };
+    if handle.is_null() {
+        return None;
     }
+    if unsafe { GetLastError() } == 183 {
+        unsafe {
+            CloseHandle(handle);
+        }
+        return None;
+    }
+    Some(MutexHold(handle))
 }
 
 #[link(name = "kernel32")]
@@ -226,12 +261,19 @@ impl App {
             )
             .map_err(|err| err.to_string())?,
         );
-        self.overlay = Some(Overlay::create(instance).map_err(|err| err.to_string())?);
+        let overlay = Overlay::create(instance).map_err(|err| err.to_string())?;
+        let owner = overlay.hwnd();
+        let hit = hit::Model::create(instance, owner, ptr).map_err(|err| err.to_string())?;
+        self.hit.hwnd = hit;
+        self.overlay = Some(overlay);
+        unsafe {
+            let _ = WTSRegisterSessionNotification(self.hwnd, NOTIFY_FOR_THIS_SESSION);
+        }
         power::set_awake(false);
         Ok(())
     }
 
-    fn open_setup(&mut self, focus_custom: bool) {
+    fn open_setup(&mut self) {
         if self.setup.is_some() {
             return;
         }
@@ -252,7 +294,6 @@ impl App {
             &copied,
             first,
             startup,
-            focus_custom,
             host,
             on_done,
             small,
@@ -276,9 +317,9 @@ impl App {
         let _ = hwnd;
     }
 
-    fn show_existing_setup(&mut self, focus_custom: bool) {
+    fn show_existing_setup(&mut self) {
         if self.setup.is_none() {
-            self.open_setup(focus_custom);
+            self.open_setup();
         }
         let hwnd = self
             .setup
@@ -347,23 +388,43 @@ impl App {
                 }
             }
             values.pill_opacity = 0.0;
-            self.start_anim(values, scene::reduced_on(), false, false, false);
+            self.start_anim(values, scene::from_current(scene::reduced_on()), false, false, false);
         } else {
             self.start_anim(
                 origin,
-                self.geometry.timelines.on.clone(),
+                scene::from_current(self.geometry.timelines.on.clone()),
                 false,
                 self.session.is_some(),
                 warn,
             );
         }
+        self.panel.reveal = 1.0;
+        self.panel.label = 1.0;
+        self.panel.pill_label = 1.0;
+        self.panel.open_w = 0.0;
+        self.panel.open_h = 0.0;
+        self.panel.surface = 0.0;
+        self.panel.content = 0.0;
+        self.panel.ghost = 0.0;
+        self.hit.aim(1);
+        self.hit.sync_motion(1.0, warn);
+        self.hit.set_shape(hit::Shape::Pill);
         if let Some(overlay) = self.overlay.as_mut() {
             overlay.show();
         }
+        self.arm(TIMER_DWELL, 1600);
+        self.hit.resync();
         self.redraw();
     }
 
     fn play_off(&mut self) {
+        self.kill(TIMER_DWELL);
+        self.hit.set_shape(hit::Shape::Hidden);
+        if self.panel.open() {
+            self.begin_collapse(true);
+        } else {
+            self.restore_focus();
+        }
         let origin = self.sample();
         if self.reduced {
             self.start_anim(origin, scene::reduced_off(), true, false, false);
@@ -400,9 +461,17 @@ impl App {
     }
 
     fn on_anim(&mut self) {
-        let Some(anim) = self.anim.as_ref() else {
+        let daybreak = self.step_daybreak();
+        let panel_live = self.step_panel();
+        if !daybreak && !panel_live {
             self.kill(TIMER_ANIM);
-            return;
+        }
+        self.redraw();
+    }
+
+    fn step_daybreak(&mut self) -> bool {
+        let Some(anim) = self.anim.as_ref() else {
+            return false;
         };
         let elapsed = anim.started.elapsed().as_secs_f32() * 1000.0;
         let duration = anim.timeline.duration_ms;
@@ -413,9 +482,11 @@ impl App {
             let then_warn = anim.then_warn;
             self.values = play(&anim.origin, &anim.timeline, duration, remaining);
             self.anim = None;
-            self.kill(TIMER_ANIM);
             if hide {
                 self.values = self.geometry.hidden;
+                self.panel = Panel::default();
+                self.panel_anim = None;
+                self.hit.set_shape(hit::Shape::Hidden);
                 if let Some(overlay) = self.overlay.as_mut() {
                     overlay.hide();
                 }
@@ -430,10 +501,35 @@ impl App {
                 let timeline = self.geometry.timelines.warn.clone();
                 self.start_anim(self.values, timeline, false, false, false);
             }
+            self.anim.is_some()
         } else if let Some(anim) = self.anim.as_ref() {
             self.values = play(&anim.origin, &anim.timeline, elapsed, remaining);
+            true
+        } else {
+            false
         }
-        self.redraw();
+    }
+
+    fn step_panel(&mut self) -> bool {
+        let Some(anim) = self.panel_anim.as_ref() else {
+            return false;
+        };
+        let elapsed = anim.started.elapsed().as_secs_f32() * 1000.0;
+        let duration = anim.timeline.duration;
+        let origin = anim.origin;
+        let tracks = anim.timeline.tracks.clone();
+        if elapsed >= duration {
+            self.panel = panel::sample(&origin, &tracks, duration);
+            self.panel_anim = None;
+            if self.panel.open_w > 0.98 {
+                self.panel.ghost = 0.0;
+            }
+            self.sync_hit_shape();
+            false
+        } else {
+            self.panel = panel::sample(&origin, &tracks, elapsed);
+            true
+        }
     }
 
     fn on_minute(&mut self) {
@@ -458,9 +554,17 @@ impl App {
             if self.reduced {
                 self.values =
                     scene::snap_tracks(&self.values, &self.geometry.timelines.warn, fraction);
+                self.panel.reveal = 1.0;
+                self.panel.label = 1.0;
             } else {
                 let timeline = self.geometry.timelines.warn.clone();
                 self.start_anim(self.values, timeline, false, false, false);
+                self.start_panel(panel::reveal_in(&self.panel, false));
+            }
+            self.hit.sync_motion(1.0, true);
+            self.hit.aim(1);
+            if self.hit.shape() == hit::Shape::Rest {
+                self.hit.set_shape(hit::Shape::Pill);
             }
         }
         self.redraw();
@@ -540,11 +644,35 @@ impl App {
             Some(overlay) => overlay.hwnd(),
             None => return,
         };
-        let label = label_text(
-            &self.geometry.label.formats,
-            self.session.is_some(),
-            self.remaining_ms().unwrap_or(0),
-        );
+        let until = self.awake && self.session.is_none();
+        let remaining = self.remaining_ms().unwrap_or(0);
+        let primary = if until {
+            "∞".to_string()
+        } else {
+            panel::primary_label(false, remaining)
+        };
+        let secondary = if until {
+            "Until off".to_string()
+        } else {
+            format!("left · ends {}", clock_after(remaining))
+        };
+        let label = if self.awake { Some(primary.clone()) } else { None };
+        let text_dip = self
+            .renderer
+            .as_ref()
+            .map(|renderer| {
+                renderer.text_dip(
+                    label.as_deref().unwrap_or("0m"),
+                    panel::label_size(label.as_deref().unwrap_or("0m")),
+                    600,
+                    monitor.dpi,
+                )
+            })
+            .unwrap_or(24.0);
+        let pill_w = panel::pill_width(text_dip);
+        self.hit
+            .place(place.x, place.y, monitor.dpi / 96.0, pill_w);
+        self.hit.sync_motion(self.panel.reveal.max(self.values.expand), self.warned());
         let frame = Frame {
             values: self.values,
             light: self.apps_light,
@@ -553,7 +681,18 @@ impl App {
             hc_text: sys_color(COLOR_WINDOWTEXT),
             hc_gray: sys_color(COLOR_GRAYTEXT),
             hc_highlight: sys_color(COLOR_HIGHLIGHT),
+            hc_highlight_text: sys_color(COLOR_HIGHLIGHTTEXT),
             label,
+            panel: self.panel,
+            text_dip,
+            primary,
+            secondary,
+            warn_text: !until && self.session.is_some() && remaining <= WARN_MS,
+            selected: self.selected_control(),
+            hot: self.hit.hot(),
+            pressed: self.hit.pressed(),
+            focus: self.focus,
+            focus_visible: self.focus_visible,
             dpi: monitor.dpi,
             origin_x: place.x,
             origin_y: place.y,
@@ -582,6 +721,7 @@ impl App {
     }
 
     fn on_display(&mut self) {
+        self.collapse_now();
         let (apps, system) = tray::apps_and_system_light();
         let reduced = reduced_motion();
         let contrast = high_contrast();
@@ -604,6 +744,8 @@ impl App {
         if let Some(overlay) = self.overlay.as_ref() {
             overlay.raise();
         }
+        self.hit.raise();
+        self.hit.resync();
         if self.awake || self.anim.is_some() {
             self.redraw();
         }
@@ -616,7 +758,6 @@ impl App {
             .hotkey
             .map(|hotkey| hotkey.label())
             .unwrap_or_else(|| "unavailable".to_string());
-        let custom = settings::custom_menu_label(&self.settings);
         let startup = settings::run_enabled();
         let model = MenuModel {
             status: &status,
@@ -624,7 +765,6 @@ impl App {
             hotkey: &hotkey,
             mode: self.settings.mode,
             minutes: self.settings.timer_minutes,
-            custom_label: &custom,
             startup,
             setup_open: self.setup.is_some(),
         };
@@ -635,26 +775,20 @@ impl App {
     fn on_menu(&mut self, id: usize) {
         match id as u32 {
             tray::CMD_TOGGLE => self.toggle(),
-            tray::CMD_30 | tray::CMD_60 | tray::CMD_120 => {
+            tray::CMD_15 | tray::CMD_30 | tray::CMD_60 => {
                 let minutes = match id as u32 {
+                    tray::CMD_15 => 15,
                     tray::CMD_30 => 30,
-                    tray::CMD_60 => 60,
-                    _ => 120,
+                    _ => 60,
                 };
-                self.settings.mode = Mode::Timer;
-                self.settings.timer_minutes = minutes;
-                let _ = settings::save(&self.settings);
+                self.set_default(Mode::Timer, minutes);
             }
-            tray::CMD_CUSTOM => self.show_existing_setup(true),
-            tray::CMD_ALWAYS => {
-                self.settings.mode = Mode::Always;
-                let _ = settings::save(&self.settings);
-            }
+            tray::CMD_UNTIL => self.set_default(Mode::Always, self.settings.timer_minutes),
             tray::CMD_STARTUP => {
                 let next = !settings::run_enabled();
                 let _ = settings::set_run(next);
             }
-            tray::CMD_SETTINGS => self.show_existing_setup(false),
+            tray::CMD_SETTINGS => self.show_existing_setup(),
             tray::CMD_QUIT => unsafe {
                 let _ = PostMessageW(self.hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
             },
@@ -684,6 +818,8 @@ impl App {
         self.kill(TIMER_ANIM);
         self.kill(TIMER_MINUTE);
         self.kill(TIMER_EXPIRE);
+        self.kill(TIMER_DWELL);
+        self.hit.destroy();
         if !self.hwnd.0.is_null() {
             hotkey::unregister(self.hwnd);
         }
@@ -699,14 +835,331 @@ impl App {
             }
         }
     }
+
+    fn set_default(&mut self, mode: Mode, minutes: u32) {
+        self.settings.mode = mode;
+        if mode == Mode::Timer {
+            self.settings.timer_minutes = minutes;
+        }
+        let _ = settings::save(&self.settings);
+        self.refresh_tray();
+    }
+
+    fn apply_mode(&mut self, mode: Mode, minutes: u32) {
+        if !self.awake {
+            return;
+        }
+        self.kill(TIMER_EXPIRE);
+        self.kill(TIMER_MINUTE);
+        let warned = self.warned();
+        if mode == Mode::Timer {
+            let total = u64::from(minutes) * 60_000;
+            self.session = Some(Session {
+                end: Instant::now() + Duration::from_millis(total),
+                total_ms: total,
+                warned: false,
+            });
+            self.arm_session();
+            let mut timeline = retarget_progress(&self.geometry.timelines.timer_start, 1.0);
+            if warned {
+                timeline = with_unwarn(timeline);
+            }
+            self.start_anim(self.sample(), timeline, false, false, false);
+        } else {
+            self.session = None;
+            let mut timeline = self.geometry.timelines.timer_cancel.clone();
+            if warned {
+                timeline = with_unwarn(timeline);
+            }
+            self.start_anim(self.sample(), timeline, false, false, false);
+        }
+        self.refresh_tray();
+    }
+
+    fn start_panel(&mut self, timeline: panel::Timeline) {
+        self.panel_anim = Some(PanelAnim {
+            origin: self.panel,
+            timeline,
+            started: Instant::now(),
+        });
+        self.arm(TIMER_ANIM, 16);
+    }
+
+    fn on_dwell(&mut self) {
+        self.kill(TIMER_DWELL);
+        if self.panel.open() || self.hit.shape() == hit::Shape::Panel {
+            return;
+        }
+        if !self.hit.cursor_in_pill() && !self.warned() {
+            self.start_panel(panel::reveal_out(&self.panel, self.reduced));
+        }
+    }
+
+    fn warned(&self) -> bool {
+        self.session.as_ref().is_some_and(|session| session.warned)
+            || self.remaining_ms().is_some_and(|ms| ms <= WARN_MS)
+    }
+
+    fn selected_control(&self) -> Control {
+        if !self.awake {
+            return Control::None;
+        }
+        match &self.session {
+            None => Control::Inf,
+            Some(session) => match session.total_ms / 60_000 {
+                15 => Control::M15,
+                30 => Control::M30,
+                60 => Control::M60,
+                _ => Control::None,
+            },
+        }
+    }
+
+    fn begin_expand(&mut self) {
+        self.kill(TIMER_DWELL);
+        self.prev_focus = unsafe { GetForegroundWindow() };
+        if self.reduced {
+            self.panel.reveal = 1.0;
+        }
+        self.start_panel(panel::expand(&self.panel, self.reduced));
+        self.hit.set_shape(hit::Shape::Panel);
+        let selected = self.selected_control();
+        self.focus = if selected == Control::None {
+            Control::M15
+        } else {
+            selected
+        };
+        self.focus_visible = false;
+        self.keys_seen = false;
+        unsafe {
+            let _ = SetForegroundWindow(self.hit.hwnd);
+            let _ = SetFocus(self.hit.hwnd);
+        }
+        if unsafe { GetForegroundWindow() } != self.hit.hwnd {
+            self.hit.install_hook();
+        }
+        self.redraw();
+    }
+
+    fn begin_collapse(&mut self, restore: bool) {
+        let to_pill = self.hit.cursor_in_pill() || self.warned();
+        if self.reduced {
+            self.panel.ghost = 1.0;
+        }
+        let timeline = panel::collapse(&self.panel, to_pill, self.reduced);
+        if self.reduced {
+            self.panel = panel::sample(&self.panel, &timeline.tracks, 0.0);
+        }
+        self.hit.remove_hook();
+        self.start_panel(timeline);
+        if restore {
+            self.restore_focus();
+        }
+    }
+
+    fn collapse_now(&mut self) {
+        let keep = self.hit.cursor_in_pill() || self.warned();
+        self.panel.open_w = 0.0;
+        self.panel.open_h = 0.0;
+        self.panel.surface = 0.0;
+        self.panel.content = 0.0;
+        self.panel.ghost = 0.0;
+        self.panel.pill_label = 1.0;
+        self.panel.reveal = if keep { 1.0 } else { 0.0 };
+        self.panel.label = self.panel.reveal;
+        self.panel_anim = None;
+        self.hit.remove_hook();
+        self.restore_focus();
+        if self.awake {
+            self.hit.aim(u8::from(keep));
+            self.hit.set_shape(if keep {
+                hit::Shape::Pill
+            } else {
+                hit::Shape::Rest
+            });
+        }
+    }
+
+    fn restore_focus(&mut self) {
+        let hit = self.hit.hwnd;
+        let prev = self.prev_focus;
+        self.prev_focus = HWND::default();
+        unsafe {
+            if GetForegroundWindow() == hit && IsWindow(prev).as_bool() {
+                let _ = SetForegroundWindow(prev);
+            }
+        }
+    }
+
+    fn activate(&mut self, control: Control) {
+        match control {
+            Control::M15 | Control::M30 | Control::M60 => {
+                let minutes = control.minutes().unwrap_or(60);
+                self.set_default(Mode::Timer, minutes);
+                self.apply_mode(Mode::Timer, minutes);
+                self.begin_collapse(true);
+            }
+            Control::Inf => {
+                self.set_default(Mode::Always, self.settings.timer_minutes);
+                self.apply_mode(Mode::Always, self.settings.timer_minutes);
+                self.begin_collapse(true);
+            }
+            Control::Off => {
+                self.begin_collapse(true);
+                self.turn(false);
+            }
+            Control::Mark => self.begin_collapse(true),
+            _ => {}
+        }
+    }
+
+    fn on_key(&mut self, key: u16) {
+        if self.hit.shape() != hit::Shape::Panel {
+            return;
+        }
+        let shift = unsafe { GetKeyState(i32::from(VK_SHIFT.0)) } < 0;
+        if key == VK_ESCAPE.0 {
+            self.begin_collapse(true);
+        } else if key == VK_RETURN.0 || key == VK_SPACE.0 {
+            self.activate(self.focus);
+        } else if key == VK_TAB.0 {
+            self.reveal_keys(false);
+            if self.keys_seen {
+                self.focus = panel::tab_next(self.focus, shift);
+            }
+            self.keys_seen = true;
+            self.redraw();
+        } else if key == VK_LEFT.0 || key == VK_UP.0 {
+            self.rove_key(false);
+        } else if key == VK_RIGHT.0 || key == VK_DOWN.0 {
+            self.rove_key(true);
+        } else if key == VK_HOME.0 || key == VK_END.0 {
+            let next = if key == VK_HOME.0 {
+                Control::M15
+            } else {
+                Control::Inf
+            };
+            if self.keys_seen {
+                self.focus = next;
+            }
+            self.keys_seen = true;
+            self.focus_visible = true;
+            self.redraw();
+        }
+    }
+
+    fn reveal_keys(&mut self, _unused: bool) {
+        self.focus_visible = true;
+    }
+
+    fn rove_key(&mut self, next: bool) {
+        if self.keys_seen && self.focus.is_timer() {
+            self.focus = panel::rove(self.focus, next);
+        }
+        self.keys_seen = true;
+        self.focus_visible = true;
+        self.redraw();
+    }
+
+    fn sync_hit_shape(&mut self) {
+        if self.hit.shape() == hit::Shape::Hidden {
+            return;
+        }
+        let shape = if self.panel.open() {
+            hit::Shape::Panel
+        } else if self.panel.reveal > 0.5 {
+            hit::Shape::Pill
+        } else {
+            hit::Shape::Rest
+        };
+        self.hit.aim(u8::from(self.panel.reveal > 0.5));
+        self.hit.set_shape(shape);
+    }
+
+    pub(crate) fn on_hit(&mut self, event: HitEvent) {
+        match event {
+            HitEvent::RevealIn => self.start_panel(panel::reveal_in(&self.panel, self.reduced)),
+            HitEvent::RevealOut => self.start_panel(panel::reveal_out(&self.panel, self.reduced)),
+            HitEvent::Hover(true) => self.start_panel(panel::hover_in(&self.panel)),
+            HitEvent::Hover(false) => self.start_panel(panel::hover_out(&self.panel)),
+            HitEvent::Press(true) => self.start_panel(panel::press_down(&self.panel)),
+            HitEvent::Press(false) => self.start_panel(panel::press_up(&self.panel)),
+            HitEvent::Expand => self.begin_expand(),
+            HitEvent::Activate(control) => self.activate(control),
+            HitEvent::Deactivate => self.begin_collapse(false),
+            HitEvent::Key(key) => self.on_key(key),
+            HitEvent::Hot => self.redraw(),
+        }
+    }
+}
+
+fn with_unwarn(mut timeline: Timeline) -> Timeline {
+    for value in [ValueId::AccentMix, ValueId::Expand, ValueId::LabelOpacity] {
+        if timeline.tracks.iter().any(|track| track.value == value) {
+            continue;
+        }
+        timeline.tracks.push(Track {
+            value,
+            from: Endpoint::Current,
+            to: Endpoint::Num(0.0),
+            delay_ms: 0.0,
+            duration_ms: 200.0,
+            ease: panel::EASE_OUT,
+        });
+    }
+    timeline.duration_ms = timeline.duration_ms.max(200.0);
+    timeline
+}
+
+fn clock_after(ms: u64) -> String {
+    let end = std::time::SystemTime::now() + Duration::from_millis(ms);
+    let Ok(unix) = end.duration_since(std::time::UNIX_EPOCH) else {
+        return String::new();
+    };
+    let ticks = unix.as_secs() * 10_000_000
+        + u64::from(unix.subsec_nanos() / 100)
+        + 11_644_473_600 * 10_000_000;
+    let file = FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    let mut utc = SYSTEMTIME::default();
+    let mut local = SYSTEMTIME::default();
+    unsafe {
+        if FileTimeToSystemTime(&file, &mut utc).is_err() {
+            return String::new();
+        }
+        if SystemTimeToTzSpecificLocalTime(None, &utc, &mut local).is_err() {
+            return String::new();
+        }
+        let mut buf = [0u16; 32];
+        let n = GetTimeFormatEx(
+            PCWSTR::null(),
+            TIME_NOSECONDS,
+            Some(std::ptr::from_ref(&local)),
+            PCWSTR::null(),
+            Some(&mut buf),
+        );
+        if n <= 1 {
+            return String::new();
+        }
+        String::from_utf16_lossy(&buf[..n as usize - 1])
+    }
 }
 
 unsafe fn on_done(host: *mut (), result: FormResult) {
     let hwnd = {
         let app = &mut *(host as *mut App);
-        app.settings = result.settings;
-        let _ = settings::save(&app.settings);
-        let _ = settings::set_run(result.startup);
+        if result.defaults {
+            app.settings.setup_completed = true;
+            app.set_default(result.settings.mode, result.settings.timer_minutes);
+            if let Some(startup) = result.startup {
+                let _ = settings::set_run(startup);
+            }
+        } else if !app.settings.setup_completed {
+            let _ = settings::mark_setup_completed();
+            app.settings.setup_completed = true;
+        }
         app.setup
             .as_ref()
             .map(|setup| setup.hwnd)
@@ -856,7 +1309,7 @@ unsafe extern "system" fn msg_proc(
             LRESULT(0)
         }
         WM_SHOW_SETUP => {
-            (*ptr).show_existing_setup(false);
+            (*ptr).show_existing_setup();
             let hwnd = (*ptr)
                 .setup
                 .as_ref()
@@ -880,8 +1333,13 @@ unsafe extern "system" fn msg_proc(
                 TIMER_ANIM => (*ptr).on_anim(),
                 TIMER_MINUTE => (*ptr).on_minute(),
                 TIMER_EXPIRE => (*ptr).on_expire(),
+                TIMER_DWELL => (*ptr).on_dwell(),
                 _ => {}
             }
+            LRESULT(0)
+        }
+        WM_WTSSESSION_CHANGE if wparam.0 == WTS_SESSION_LOCK => {
+            (*ptr).collapse_now();
             LRESULT(0)
         }
         WM_SETTINGCHANGE | WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SYSCOLORCHANGE => {
@@ -893,6 +1351,9 @@ unsafe extern "system" fn msg_proc(
             let on = (*ptr).awake;
             let light = (*ptr).system_light;
             let px = icon_px(hwnd);
+            if let Some(tray) = (*ptr).tray.as_mut() {
+                tray.abandon();
+            }
             (*ptr).tray = Tray::add(hwnd, on, light, &tip, px).ok();
             if let Some(overlay) = (*ptr).overlay.as_ref() {
                 overlay.raise();

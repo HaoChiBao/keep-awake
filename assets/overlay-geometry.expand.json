@@ -1,0 +1,990 @@
+{
+  "schemaVersion": 1,
+  "kind": "expand",
+  "version": 2,
+  "base": {
+    "file": "assets/overlay-geometry.json",
+    "direction": "daybreak",
+    "note": "Extends the shipped Daybreak file. Every Daybreak primitive is drawn unchanged, translated by daybreakOffset. Nothing in the base file changes."
+  },
+  "canvas": {
+    "w": 272,
+    "h": 96,
+    "note": "One fixed canvas for the overlay, collapsed or expanded. Placement math is unchanged (right/bottom anchored), so a bigger canvas grows up and left and the badge does not move."
+  },
+  "daybreakOffset": {
+    "x": 184,
+    "y": 44,
+    "note": "Translate the Daybreak drawing by this many DIP. Daybreak pill right edge lands at canvas x = 76 + 184 = 260, pill bottom at y = 40 + 44 = 84."
+  },
+  "placement": {
+    "pillInsetRightDIP": 16,
+    "pillInsetBottomDIP": 12,
+    "canvasRightPastWorkDIP": 4,
+    "note": "Same as Daybreak. origin_x = work.right - (canvas.w - 4); origin_y = work.bottom - canvas.h (autohide floor as in PR #1)."
+  },
+  "anchor": {
+    "x": 260,
+    "y": 84,
+    "note": "Bottom-right corner shared by the collapsed pill and the panel (canvas DIP). All panel geometry and the transform origin are measured from here."
+  },
+  "rest": {
+    "discDIP": 20,
+    "scale": 0.7142857142857143,
+    "note": "Rest state: the Daybreak badge at 20 DIP (scale 20/28 = 0.714 about the disc center). Surface, hairline and shadow are the Daybreak tokens; the sun glyph and the drain ring are the Daybreak primitives scaled by the same factor, so a running timer still drains at rest. Disc center is fixed at the anchor minus (14, 14), so the sun never moves between rest, hover and panel. The visible container is drawn at real size (not transform-scaled), so the 1 px hairline stays 1 px."
+  },
+  "hover": {
+    "intentMs": 80,
+    "hideDelayMs": 400,
+    "onDwellMs": 1600,
+    "label": {
+      "sizeDIP": 12,
+      "infSizeDIP": 15,
+      "weight": 600,
+      "tabularFigures": true,
+      "color": "theme.text",
+      "formats": {
+        "underOne": "<1m",
+        "minutes": "{n}m",
+        "hours": "{h}h",
+        "infinite": "∞"
+      }
+    },
+    "note": "Hover grows the rest disc into the Daybreak pill (fully round capsule). Width is content-sized: pillW = 28 + 2*gap.iconText + ceil(textWidth). The label is end-anchored to the mark (right edge at mark-left - gap.iconText); left padding uses the same token, so the inset is symmetric: [8][text][8][mark]. The mark stays flush with the right cap and never translates. \"24m\" at 12/600 tabular is ~26.1 DIP, so that pill is 71 DIP; \"∞\" at 15/600 is ~14.5 DIP, pill 59 DIP."
+  },
+  "panel": {
+    "w": 248,
+    "h": 72,
+    "radius": 14,
+    "note": "Rounded rect with right = anchor.x and bottom = anchor.y. Radius 14 equals the badge radius, so the badge's bottom-right curve IS the panel corner. Layout below is panel-local, top-left = (anchor.x - w, anchor.y - h).",
+    "surface": {
+      "dark": "rgba(32,32,32,0.96)",
+      "light": "rgba(252,252,252,0.98)",
+      "note": "Lerp from the Daybreak pill surface (0.88 / 0.94 alpha) by `surface`. Same hairline and two-layer shadow tokens as Daybreak."
+    },
+    "segmented": {
+      "id": "timers",
+      "x": 8,
+      "y": 8,
+      "w": 156,
+      "h": 32,
+      "radius": 6,
+      "inset": 2,
+      "items": [
+        {
+          "id": "t15",
+          "label": "15m",
+          "minutes": 15
+        },
+        {
+          "id": "t30",
+          "label": "30m",
+          "minutes": 30
+        },
+        {
+          "id": "t60",
+          "label": "1h",
+          "minutes": 60
+        },
+        {
+          "id": "tinf",
+          "label": "∞",
+          "minutes": null,
+          "a11yName": "Until off"
+        }
+      ],
+      "itemW": 38,
+      "itemH": 28,
+      "itemRadius": 4,
+      "font": {
+        "sizeDIP": 12,
+        "weight": 600,
+        "tabularFigures": true
+      },
+      "infSizeDIP": 15,
+      "note": "Track = rounded rect; items laid out left to right from x + inset, each itemW wide, itemH tall at y + inset."
+    },
+    "offButton": {
+      "id": "off",
+      "x": 172,
+      "y": 8,
+      "w": 68,
+      "h": 32,
+      "radius": 6,
+      "label": "Turn off",
+      "font": {
+        "sizeDIP": 12,
+        "weight": 600
+      }
+    },
+    "footer": {
+      "y": 44,
+      "h": 28,
+      "textX": 12,
+      "textAlign": "end",
+      "centerY": 58,
+      "primary": {
+        "sizeDIP": 13,
+        "weight": 600,
+        "tabularFigures": true
+      },
+      "secondary": {
+        "sizeDIP": 12,
+        "weight": 400,
+        "gapDIP": 5
+      },
+      "markArea": {
+        "id": "mark",
+        "cx": 234,
+        "cy": 58,
+        "r": 14,
+        "note": "The Daybreak badge circle. Its mark is drawn by the Daybreak primitives, unmoved. Clicking here collapses."
+      },
+      "copy": {
+        "timer": {
+          "primary": "{remaining}",
+          "secondary": "left · ends {endTime}",
+          "remaining": "formats below (panel-only; the collapsed pill keeps Daybreak label formats)",
+          "formats": {
+            "underOne": "<1m",
+            "minutes": "{n}m",
+            "hours": "{h}h",
+            "hoursMinutes": "{h}h {m}m",
+            "rule": "n = ceil(remaining / 60 s). n < 60 -> minutes; n >= 60 -> hours when n % 60 == 0, else hoursMinutes (m not zero-padded)."
+          },
+          "endTime": "GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT, TIME_NOSECONDS)"
+        },
+        "warn": {
+          "primary": "{remaining}",
+          "primaryColor": "warn",
+          "secondary": "left · ends {endTime}"
+        },
+        "always": {
+          "primary": "∞",
+          "primarySizeDIP": 15,
+          "secondary": "Until off"
+        }
+      }
+    },
+    "tabOrder": [
+      "timers",
+      "off",
+      "mark"
+    ]
+  },
+  "tokens": {
+    "dark": {
+      "track": "rgba(255,255,255,0.06)",
+      "itemText": "rgba(255,255,255,0.78)",
+      "itemHover": "rgba(255,255,255,0.07)",
+      "itemPressed": "rgba(255,255,255,0.11)",
+      "selectedFill": "rgba(255,194,75,0.18)",
+      "selectedText": "#FFC24B",
+      "offFill": "rgba(255,255,255,0.08)",
+      "offHover": "rgba(255,255,255,0.12)",
+      "offPressed": "rgba(255,255,255,0.16)",
+      "offText": "rgba(255,255,255,0.96)",
+      "primaryText": "rgba(255,255,255,0.96)",
+      "secondaryText": "rgba(255,255,255,0.62)",
+      "warnText": "#FF8A63",
+      "focusRing": "#FFFFFF",
+      "pillHoverSurface": "rgba(48,48,48,0.92)",
+      "pillHoverHairline": "rgba(255,255,255,0.20)"
+    },
+    "light": {
+      "track": "rgba(0,0,0,0.045)",
+      "itemText": "rgba(26,26,26,0.78)",
+      "itemHover": "rgba(0,0,0,0.05)",
+      "itemPressed": "rgba(0,0,0,0.09)",
+      "selectedFill": "rgba(186,109,0,0.12)",
+      "selectedText": "#8A5000",
+      "offFill": "rgba(0,0,0,0.06)",
+      "offHover": "rgba(0,0,0,0.09)",
+      "offPressed": "rgba(0,0,0,0.12)",
+      "offText": "rgba(26,26,26,0.96)",
+      "primaryText": "rgba(26,26,26,0.96)",
+      "secondaryText": "rgba(26,26,26,0.62)",
+      "warnText": "#C2410C",
+      "focusRing": "#1A1A1A",
+      "pillHoverSurface": "rgba(240,240,240,0.97)",
+      "pillHoverHairline": "rgba(0,0,0,0.22)"
+    },
+    "focusRing": {
+      "widthDIP": 2,
+      "gapDIP": 1,
+      "segmentGapDIP": 0,
+      "markRadiusDIP": 16,
+      "note": "Stroke centerline = control rect outset by gap + width/2 (Off: outset 2; segment items: outset 1, so the ring sits in the 2 DIP track inset; mark: circle r 16 around the badge center). Radius = control radius + outset. Drawn above content, not clipped. Only when focus came from the keyboard (focus-visible)."
+    },
+    "pressScale": 0.96,
+    "gap": {
+      "iconText": 8,
+      "note": "ONE token, in DIP. The space between a text run and the 28 DIP mark box (the disc / sun), used in the hover pill, the warn pill, the until-off pill, and the panel footer row. The same value is the pill's left padding, so the text is symmetrically inset: [8][text][8][mark]. The mark is flush with the right cap; 8 optically balances that cap (the ring sits 2 DIP in, and the box corners of a circle read as padding). 6 was tried and still felt tight on \"24m\" at 12/600. At 100% this is 8 px; at 150% it is 12 px."
+    },
+    "note": "Contrast (worst case wall behind): item text >= 7.7:1, selected text >= 5.2:1 (light uses #8A5000, not the #BA6D00 accent, which is 3.2:1 on the tint), secondary >= 4.7:1, warn >= 4.8:1."
+  },
+  "hit": {
+    "rest": {
+      "shape": "circle",
+      "diameterDIP": 36,
+      "center": "badge disc center = anchor - (14, 14)",
+      "note": "The visible disc is 20 DIP; the target is 36 (outset 8). The only place the target is bigger than what you see."
+    },
+    "pill": {
+      "shape": "capsule",
+      "from": "visible hover/warn pill (content-sized) x 28",
+      "outsetDIP": 4,
+      "h": 36,
+      "radius": 18,
+      "note": "Width = current pillW + 8 (outset 4 on each side). Used whenever the pill is showing (hover, warn, on-dwell, during the reveal/hide animations). The right 36 circle is the same as `rest`, so growing to the capsule never moves the region under a cursor sitting on the badge. The left outset is the hysteresis: the cursor on the label stays inside."
+    },
+    "panel": {
+      "shape": "roundedRect",
+      "rect": "panel",
+      "outsetDIP": 0,
+      "radius": 14
+    },
+    "off": {
+      "shape": "none",
+      "note": "Hit window hidden. Nothing is clickable or hoverable while off or while the off timeline plays."
+    },
+    "switching": "Rest -> pill when the intent timer fires (start of revealIn), or at expand start. Pill -> rest when the hide animation ENDS (not at its start: a re-entry during the 100 ms hide must still land on the pill). Pill -> panel at expand start. Panel -> pill (cursor inside the pill region) or rest at collapse start."
+  },
+  "values": {
+    "keys": [
+      "openW",
+      "openH",
+      "surface",
+      "content",
+      "pillLabel",
+      "press",
+      "hover",
+      "ghost",
+      "reveal",
+      "label"
+    ],
+    "collapsed": {
+      "openW": 0,
+      "openH": 0,
+      "surface": 0,
+      "content": 0,
+      "pillLabel": 1,
+      "press": 1,
+      "hover": 0,
+      "ghost": 0,
+      "reveal": 0,
+      "label": 0
+    },
+    "expanded": {
+      "openW": 1,
+      "openH": 1,
+      "surface": 1,
+      "content": 1,
+      "pillLabel": 0,
+      "press": 1,
+      "hover": 0,
+      "ghost": 0,
+      "reveal": 1,
+      "label": 0
+    },
+    "containerRect": "r = max(reveal, Daybreak expand). pillRect(r): h = lerp(20, 28, r); w = lerp(20, pillW, r) with pillW = 28 + 2*gap.iconText + ceil(textWidth); right = lerp(anchor.x - 4, anchor.x, r); bottom = lerp(anchor.y - 4, anchor.y, r). The disc center is fixed, so the left edge travels (pillW - 20) DIP and the cap grows 4 DIP up/right/down. container = lerp(pillRect, panelRect, openW for x, openH for y); radius = h/2 (fully round until the panel, then min(14, h/2)). Snap edges with S() only when settled (openW and openH in {0,1}); use P() while moving. The Daybreak mark (sun + ring) is drawn with pillScale x lerp(0.714, 1, r).",
+    "note": "reveal (0 = rest 20 DIP disc, 1 = content-sized pill) is new. Daybreak warn still sets expand, but the container follows the shared revealIn / revealOut tracks (play revealIn when warn starts; r = max(reveal, expand) means the faster 120 ms grow wins). The last-5-min pill is always out at rest. label = opacity of the time-left label in the pill; the drawn label is also gated until (w - h) >= textWidth + gap.iconText, and is clipped to the container, so the text never appears clipped mid-growth. Drawn opacity is max(Daybreak labelOpacity, label) x pillLabel x gate. pillLabel fades the pill label while the panel opens. press scales the container about the Daybreak scaleOrigin (collapsed only). hover lerps the pill surface/hairline to the hover tokens (collapsed only). ghost (reduced motion only) = opacity of a full-size panel surface drawn over the morphing container while openW < 1; content is clipped to the full panel while ghost > 0."
+  },
+  "timelines": {
+    "expand": {
+      "durationMs": 180,
+      "trigger": "click (button-up) on the collapsed pill",
+      "tracks": [
+        {
+          "value": "openW",
+          "from": "current",
+          "to": 1,
+          "delayMs": 0,
+          "durationMs": 180,
+          "ease": [
+            0.23,
+            1,
+            0.32,
+            1
+          ]
+        },
+        {
+          "value": "openH",
+          "from": "current",
+          "to": 1,
+          "delayMs": 0,
+          "durationMs": 180,
+          "ease": [
+            0.23,
+            1,
+            0.32,
+            1
+          ]
+        },
+        {
+          "value": "surface",
+          "from": "current",
+          "to": 1,
+          "delayMs": 0,
+          "durationMs": 180,
+          "ease": [
+            0.23,
+            1,
+            0.32,
+            1
+          ]
+        },
+        {
+          "value": "pillLabel",
+          "from": "current",
+          "to": 0,
+          "delayMs": 0,
+          "durationMs": 60,
+          "ease": [
+            0.23,
+            1,
+            0.32,
+            1
+          ]
+        },
+        {
+          "value": "content",
+          "from": "current",
+          "to": 1,
+          "delayMs": 30,
+          "durationMs": 120,
+          "ease": [
+            0.23,
+            1,
+            0.32,
+            1
+          ]
+        },
+        {
+          "value": "press",
+          "from": "current",
+          "to": 1,
+          "delayMs": 0,
+          "durationMs": 180,
+          "ease": [
+            0.23,
+            1,
+            0.32,
+            1
+          ]
+        },
+        {
+          "value": "reveal",
+          "from": "current",
+          "to": 1,
+          "delayMs": 0,
+          "durationMs": 180,
+          "ease": [
+            0.23,
+            1,
+            0.32,
+            1
+          ]
+        },
+        {
+          "value": "ghost",
+          "from": 0,
+          "to": 0,
+          "delayMs": 0,
+          "durationMs": 0,
+          "ease": [
+            0.23,
+            1,
+            0.32,
+            1
+          ]
+        }
+      ]
+    },
+    "collapse": {
+      "durationMs": 140,
+      "trigger": "outside click / Esc / click on the mark / timer picked",
+      "tracks": [
+        {
+          "value": "content",
+          "from": "current",
+          "to": 0,
+          "delayMs": 0,
+          "durationMs": 60,
+          "ease": [
+            0.23,
+            1,
+            0.32,
+            1
+          ]
+        },
+        {
+          "value": "openW",
+          "from": "current",
+          "to": 0,
+          "delayMs": 0,
+          "durationMs": 140,
+          "ease": [
+            0.23,
+            1,
+            0.32,
+            1
+          ]
+        },
+        {
+          "value": "openH",
+          "from": "current",
+          "to": 0,
+          "delayMs": 0,
+          "durationMs": 140,
+          "ease": [
+            0.23,
+            1,
+            0.32,
+            1
+          ]
+        },
+        {
+          "value": "surface",
+          "from": "current",
+          "to": 0,
+          "delayMs": 0,
+          "durationMs": 140,
+          "ease": [
+            0.23,
+            1,
+            0.32,
+            1
+          ]
+        },
+        {
+          "value": "pillLabel",
+          "from": "current",
+          "to": 1,
+          "delayMs": 80,
+          "durationMs": 60,
+          "ease": [
+            0.23,
+            1,
+            0.32,
+            1
+          ]
+        },
+        {
+          "value": "reveal",
+          "from": "current",
+          "to": "revealTo",
+          "delayMs": 0,
+          "durationMs": 140,
+          "ease": [
+            0.23,
+            1,
+            0.32,
+            1
+          ]
+        },
+        {
+          "value": "label",
+          "from": "current",
+          "to": "labelTo",
+          "delayMs": 0,
+          "durationMs": 60,
+          "ease": [
+            0.23,
+            1,
+            0.32,
+            1
+          ]
+        },
+        {
+          "value": "ghost",
+          "from": 0,
+          "to": 0,
+          "delayMs": 0,
+          "durationMs": 0,
+          "ease": [
+            0.23,
+            1,
+            0.32,
+            1
+          ]
+        }
+      ],
+      "params": {
+        "revealTo": "1 if the cursor is inside the pill region at collapse start, else 0; labelTo = revealTo"
+      }
+    },
+    "reducedExpand": {
+      "durationMs": 100,
+      "note": "SPI_GETCLIENTAREAANIMATION = FALSE. Nothing changes size on screen: the full panel crossfades in over the pill (ghost 0 -> 1), then the container geometry snaps to the panel on the last frame, which looks identical.",
+      "tracks": [
+        {
+          "value": "ghost",
+          "from": "current",
+          "to": 1,
+          "delayMs": 0,
+          "durationMs": 100,
+          "ease": [
+            0.25,
+            0.1,
+            0.25,
+            1
+          ]
+        },
+        {
+          "value": "content",
+          "from": "current",
+          "to": 1,
+          "delayMs": 0,
+          "durationMs": 100,
+          "ease": [
+            0.25,
+            0.1,
+            0.25,
+            1
+          ]
+        },
+        {
+          "value": "pillLabel",
+          "from": "current",
+          "to": 0,
+          "delayMs": 0,
+          "durationMs": 100,
+          "ease": [
+            0.25,
+            0.1,
+            0.25,
+            1
+          ]
+        },
+        {
+          "value": "surface",
+          "from": "current",
+          "to": 1,
+          "delayMs": 100,
+          "durationMs": 0,
+          "ease": [
+            0.23,
+            1,
+            0.32,
+            1
+          ]
+        },
+        {
+          "value": "openW",
+          "from": "current",
+          "to": 1,
+          "delayMs": 100,
+          "durationMs": 0,
+          "ease": [
+            0.23,
+            1,
+            0.32,
+            1
+          ]
+        },
+        {
+          "value": "openH",
+          "from": "current",
+          "to": 1,
+          "delayMs": 100,
+          "durationMs": 0,
+          "ease": [
+            0.23,
+            1,
+            0.32,
+            1
+          ]
+        },
+        {
+          "value": "reveal",
+          "from": "current",
+          "to": 1,
+          "delayMs": 0,
+          "durationMs": 0,
+          "ease": [
+            0.23,
+            1,
+            0.32,
+            1
+          ]
+        }
+      ]
+    },
+    "reducedCollapse": {
+      "durationMs": 80,
+      "tracks": [
+        {
+          "value": "openW",
+          "from": 0,
+          "to": 0,
+          "delayMs": 0,
+          "durationMs": 0,
+          "ease": [
+            0.23,
+            1,
+            0.32,
+            1
+          ]
+        },
+        {
+          "value": "openH",
+          "from": 0,
+          "to": 0,
+          "delayMs": 0,
+          "durationMs": 0,
+          "ease": [
+            0.23,
+            1,
+            0.32,
+            1
+          ]
+        },
+        {
+          "value": "surface",
+          "from": 0,
+          "to": 0,
+          "delayMs": 0,
+          "durationMs": 0,
+          "ease": [
+            0.23,
+            1,
+            0.32,
+            1
+          ]
+        },
+        {
+          "value": "ghost",
+          "from": 1,
+          "to": 0,
+          "delayMs": 0,
+          "durationMs": 80,
+          "ease": [
+            0.25,
+            0.1,
+            0.25,
+            1
+          ]
+        },
+        {
+          "value": "content",
+          "from": "current",
+          "to": 0,
+          "delayMs": 0,
+          "durationMs": 80,
+          "ease": [
+            0.25,
+            0.1,
+            0.25,
+            1
+          ]
+        },
+        {
+          "value": "pillLabel",
+          "from": "current",
+          "to": 1,
+          "delayMs": 0,
+          "durationMs": 80,
+          "ease": [
+            0.25,
+            0.1,
+            0.25,
+            1
+          ]
+        },
+        {
+          "value": "reveal",
+          "from": "current",
+          "to": "revealTo",
+          "delayMs": 0,
+          "durationMs": 0,
+          "ease": [
+            0.23,
+            1,
+            0.32,
+            1
+          ]
+        },
+        {
+          "value": "label",
+          "from": "current",
+          "to": "labelTo",
+          "delayMs": 0,
+          "durationMs": 0,
+          "ease": [
+            0.23,
+            1,
+            0.32,
+            1
+          ]
+        }
+      ],
+      "note": "Container snaps to the pill under a full-opacity ghost panel (same pixels), then the ghost and content fade out. The mark is in the same spot in both states, so it never flickers."
+    },
+    "press": {
+      "durationMs": 100,
+      "trigger": "button-down on the collapsed pill",
+      "tracks": [
+        {
+          "value": "press",
+          "from": "current",
+          "to": 0.96,
+          "delayMs": 0,
+          "durationMs": 100,
+          "ease": [
+            0.23,
+            1,
+            0.32,
+            1
+          ]
+        }
+      ]
+    },
+    "release": {
+      "durationMs": 160,
+      "trigger": "button-up off the pill (cancelled click)",
+      "tracks": [
+        {
+          "value": "press",
+          "from": "current",
+          "to": 1,
+          "delayMs": 0,
+          "durationMs": 160,
+          "ease": [
+            0.23,
+            1,
+            0.32,
+            1
+          ]
+        }
+      ]
+    },
+    "revealIn": {
+      "durationMs": 120,
+      "trigger": "intent timer (80 ms after the cursor enters the rest region) fired with the cursor still inside; or the cursor re-enters during a hide; also played when Daybreak warn starts, so the warn pill uses the same grow",
+      "note": "The rest disc stays anchored; the container grows left out of it, the same physical motion as the click-to-panel expand (Daybreak ease-out, 0.23 1 0.32 1). Height 20 -> 28, width 20 -> pillW, radius = h/2 (always fully round). The sun scales 0.714 -> 1 about its own center and never translates. The label is end-anchored to the mark and stays clipped to the container; it fades and slides 4 DIP in from the mark only once (w - h) >= textWidth + gap.iconText (no clipped text).",
+      "tracks": [
+        {
+          "value": "reveal",
+          "from": "current",
+          "to": 1,
+          "delayMs": 0,
+          "durationMs": 120,
+          "ease": [
+            0.23,
+            1,
+            0.32,
+            1
+          ]
+        },
+        {
+          "value": "label",
+          "from": "current",
+          "to": 1,
+          "delayMs": 0,
+          "durationMs": 120,
+          "ease": [
+            0.23,
+            1,
+            0.32,
+            1
+          ]
+        }
+      ]
+    },
+    "revealOut": {
+      "durationMs": 140,
+      "trigger": "hide timer (400 ms after the cursor left the pill region) fired with the cursor still outside",
+      "note": "Reverses the grow: the container retracts into the disc. The label fades and slides out first (40 ms); the shape starts at 40 ms and takes 100 ms, so the text is gone before the cap would clip it. The shape is slightly faster than the 120 ms entrance (100 vs 120), still readable at 1x with this ease-out.",
+      "tracks": [
+        {
+          "value": "label",
+          "from": "current",
+          "to": 0,
+          "delayMs": 0,
+          "durationMs": 40,
+          "ease": [
+            0.23,
+            1,
+            0.32,
+            1
+          ]
+        },
+        {
+          "value": "reveal",
+          "from": "current",
+          "to": 0,
+          "delayMs": 40,
+          "durationMs": 100,
+          "ease": [
+            0.23,
+            1,
+            0.32,
+            1
+          ]
+        }
+      ]
+    },
+    "reducedRevealIn": {
+      "durationMs": 100,
+      "note": "Size changes instantly; only opacity animates.",
+      "tracks": [
+        {
+          "value": "reveal",
+          "from": "current",
+          "to": 1,
+          "delayMs": 0,
+          "durationMs": 0,
+          "ease": [
+            0.23,
+            1,
+            0.32,
+            1
+          ]
+        },
+        {
+          "value": "label",
+          "from": "current",
+          "to": 1,
+          "delayMs": 0,
+          "durationMs": 100,
+          "ease": [
+            0.25,
+            0.1,
+            0.25,
+            1
+          ]
+        }
+      ]
+    },
+    "reducedRevealOut": {
+      "durationMs": 80,
+      "tracks": [
+        {
+          "value": "label",
+          "from": "current",
+          "to": 0,
+          "delayMs": 0,
+          "durationMs": 80,
+          "ease": [
+            0.25,
+            0.1,
+            0.25,
+            1
+          ]
+        },
+        {
+          "value": "reveal",
+          "from": "current",
+          "to": 0,
+          "delayMs": 80,
+          "durationMs": 0,
+          "ease": [
+            0.23,
+            1,
+            0.32,
+            1
+          ]
+        }
+      ]
+    },
+    "hoverIn": {
+      "durationMs": 100,
+      "tracks": [
+        {
+          "value": "hover",
+          "from": "current",
+          "to": 1,
+          "delayMs": 0,
+          "durationMs": 100,
+          "ease": [
+            0.25,
+            0.1,
+            0.25,
+            1
+          ]
+        }
+      ]
+    },
+    "hoverOut": {
+      "durationMs": 150,
+      "tracks": [
+        {
+          "value": "hover",
+          "from": "current",
+          "to": 0,
+          "delayMs": 0,
+          "durationMs": 150,
+          "ease": [
+            0.25,
+            0.1,
+            0.25,
+            1
+          ]
+        }
+      ]
+    },
+    "unwarn": {
+      "durationMs": 200,
+      "trigger": "a timer is picked while the warn state is showing",
+      "note": "accentMix can take the longer 200 ms; the shape uses the same tracks as revealOut (label out in 40 ms, then the pill retracts into the disc in 100 ms) so warn-out matches hover-out.",
+      "tracks": [
+        {
+          "value": "accentMix",
+          "from": "current",
+          "to": 0,
+          "delayMs": 0,
+          "durationMs": 200,
+          "ease": [
+            0.23,
+            1,
+            0.32,
+            1
+          ]
+        },
+        {
+          "value": "labelOpacity",
+          "from": "current",
+          "to": 0,
+          "delayMs": 0,
+          "durationMs": 40,
+          "ease": [
+            0.23,
+            1,
+            0.32,
+            1
+          ]
+        },
+        {
+          "value": "expand",
+          "from": "current",
+          "to": 0,
+          "delayMs": 40,
+          "durationMs": 100,
+          "ease": [
+            0.23,
+            1,
+            0.32,
+            1
+          ]
+        }
+      ]
+    }
+  },
+  "interruption": {
+    "rule": "Every track starts from the live value (from: \"current\"). A new expand/collapse replaces the running one; it never queues behind it.",
+    "reversalEase": [
+      0.77,
+      0,
+      0.175,
+      1
+    ],
+    "reversal": "When a transition starts while openW or reveal is strictly between 0 and 1 (a reversal), the openW/openH/surface/reveal tracks use reversalEase (strong ease-in-out) instead of ease-out: the panel is still moving the other way, so the new motion starts from rest instead of lurching ~100 DIP in the first frame.",
+    "durationScale": "durationMs and delayMs scale by remaining distance: k = |target - value_now| for the primary track (openW for expand/collapse, reveal for revealIn/revealOut), both normalized 0..1; duration = max(60, round(durationMs * k)), delay = round(delayMs * k).",
+    "easing": "cubic-bezier(0.23, 1, 0.32, 1) on every expand/collapse/press/reveal track (the Daybreak token), so hover-grow and click-to-panel read as one system. The hover tint and the reduced-motion label fades use CSS `ease` (0.25, 0.1, 0.25, 1) so the fade is perceptible instead of front-loaded."
+  },
+  "motion": {
+    "noIdleLoop": true,
+    "note": "Once settled, repaint only on state changes, hover/press, focus moves, and the minute tick (footer text + ring)."
+  }
+}

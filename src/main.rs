@@ -1,6 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod hotkey;
+mod panel;
 mod power;
 mod scene;
 mod settings;
@@ -11,6 +12,8 @@ mod tween;
 mod app;
 #[cfg(windows)]
 mod draw;
+#[cfg(windows)]
+mod hit;
 #[cfg(windows)]
 mod ico;
 #[cfg(windows)]

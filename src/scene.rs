@@ -265,6 +265,13 @@ pub struct Geometry {
     pub direction: Direction,
     pub canvas_w: f32,
     pub canvas_h: f32,
+    pub expand: bool,
+    pub offset_x: f32,
+    pub offset_y: f32,
+    pub anchor_x: f32,
+    pub anchor_y: f32,
+    pub inset_right: f32,
+    pub inset_bottom: f32,
     pub past_work: f32,
     pub pill: Pill,
     pub mark: MarkKind,
@@ -313,6 +320,10 @@ pub struct PlaceInput {
     pub canvas_w: f32,
     pub canvas_h: f32,
     pub past_work: f32,
+    pub anchor_x: f32,
+    pub anchor_y: f32,
+    pub inset_right: f32,
+    pub inset_bottom: f32,
     pub scale: f32,
 }
 
@@ -320,8 +331,19 @@ pub fn place(input: &PlaceInput) -> Placement {
     let scale = if input.scale > 0.0 { input.scale } else { 1.0 };
     let w = (input.canvas_w * scale).round() as i32;
     let h = (input.canvas_h * scale).round() as i32;
-    let past = (input.past_work * scale).round() as i32;
-    let x = input.work_right - (w - past);
+    let (x, y_anchor) = if input.anchor_x > 0.0 {
+        let anchor_x = (input.anchor_x * scale).round() as i32;
+        let anchor_y = (input.anchor_y * scale).round() as i32;
+        let inset_r = (input.inset_right * scale).round() as i32;
+        let inset_b = (input.inset_bottom * scale).round() as i32;
+        (
+            input.work_right - inset_r - anchor_x,
+            input.work_bottom - inset_b - anchor_y,
+        )
+    } else {
+        let past = (input.past_work * scale).round() as i32;
+        (input.work_right - (w - past), input.work_bottom - h)
+    };
     let bottom_delta = input.monitor_bottom - input.work_bottom;
     let side = input.work_left != input.monitor_left || input.work_right != input.monitor_right;
     let floor = if input.autohide && bottom_delta == 0 && !side {
@@ -331,12 +353,13 @@ pub fn place(input: &PlaceInput) -> Placement {
     };
     Placement {
         x,
-        y: input.work_bottom - floor - h,
+        y: y_anchor - floor,
         w: w.max(1),
         h: h.max(1),
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn label_text(formats: &Formats, timer_active: bool, remaining_ms: u64) -> Option<String> {
     if !timer_active {
         return formats.idle.clone();
@@ -384,6 +407,15 @@ pub fn play(origin: &Values, timeline: &Timeline, t_ms: f32, remaining: f32) -> 
 
 pub fn snap_tracks(origin: &Values, timeline: &Timeline, remaining: f32) -> Values {
     play(origin, timeline, timeline.duration_ms.max(0.0), remaining)
+}
+
+pub fn from_current(mut timeline: Timeline) -> Timeline {
+    for track in &mut timeline.tracks {
+        if matches!(track.from, Endpoint::Num(_)) {
+            track.from = Endpoint::Current;
+        }
+    }
+    timeline
 }
 
 pub fn retarget_progress(timeline: &Timeline, to: f32) -> Timeline {
@@ -439,7 +471,20 @@ fn endpoint(end: Endpoint, origin: &Values, id: ValueId, remaining: f32) -> f32 
 }
 
 pub fn shipped() -> Result<Geometry, String> {
-    parse(include_str!("../assets/overlay-geometry.json"))
+    let mut geometry = parse(include_str!("../assets/overlay-geometry.json"))?;
+    let expand: ExpandFile =
+        serde_json::from_str(include_str!("../assets/overlay-geometry.expand.json"))
+            .map_err(|err| err.to_string())?;
+    geometry.expand = true;
+    geometry.canvas_w = expand.canvas.w;
+    geometry.canvas_h = expand.canvas.h;
+    geometry.offset_x = expand.daybreak_offset.x;
+    geometry.offset_y = expand.daybreak_offset.y;
+    geometry.anchor_x = expand.anchor.x;
+    geometry.anchor_y = expand.anchor.y;
+    geometry.inset_right = expand.placement.pill_inset_right;
+    geometry.inset_bottom = expand.placement.pill_inset_bottom;
+    Ok(geometry)
 }
 
 pub fn parse(text: &str) -> Result<Geometry, String> {
@@ -467,6 +512,13 @@ fn convert(raw: Raw) -> Result<Geometry, String> {
         direction,
         canvas_w: raw.canvas.w,
         canvas_h: raw.canvas.h,
+        expand: false,
+        offset_x: 0.0,
+        offset_y: 0.0,
+        anchor_x: 0.0,
+        anchor_y: 0.0,
+        inset_right: 16.0,
+        inset_bottom: 12.0,
         past_work: raw.placement.canvas_right_past_work,
         pill: Pill {
             height: raw.pill.height,
@@ -697,6 +749,23 @@ struct RawCanvas {
 struct RawPlacement {
     #[serde(rename = "canvasRightPastWorkDIP")]
     canvas_right_past_work: f32,
+}
+
+#[derive(Deserialize)]
+struct ExpandFile {
+    canvas: RawCanvas,
+    #[serde(rename = "daybreakOffset")]
+    daybreak_offset: RawPoint,
+    anchor: RawPoint,
+    placement: ExpandPlacement,
+}
+
+#[derive(Deserialize)]
+struct ExpandPlacement {
+    #[serde(rename = "pillInsetRightDIP")]
+    pill_inset_right: f32,
+    #[serde(rename = "pillInsetBottomDIP")]
+    pill_inset_bottom: f32,
 }
 
 #[derive(Deserialize)]
@@ -944,14 +1013,17 @@ mod tests {
     };
 
     #[test]
-    fn shipped_daybreak_reads_canvas_from_the_file() {
+    fn shipped_expand_canvas_uses_the_spec_insets() {
         let geometry = shipped().unwrap();
         assert_eq!(geometry.direction, Direction::Daybreak);
         assert_eq!(geometry.mark, MarkKind::Sunrise);
         assert_eq!(geometry.progress, ProgressKind::Ring);
-        assert_eq!(geometry.canvas_w, 88.0);
-        assert_eq!(geometry.canvas_h, 52.0);
-        let placed = place(&PlaceInput {
+        assert!(geometry.expand);
+        assert_eq!(geometry.canvas_w, 272.0);
+        assert_eq!(geometry.canvas_h, 96.0);
+        assert_eq!(geometry.inset_right, 16.0);
+        assert_eq!(geometry.inset_bottom, 12.0);
+        let input = |scale| PlaceInput {
             work_left: 0,
             work_top: 0,
             work_right: 1920,
@@ -963,31 +1035,22 @@ mod tests {
             canvas_w: geometry.canvas_w,
             canvas_h: geometry.canvas_h,
             past_work: geometry.past_work,
-            scale: 1.0,
-        });
-        assert_eq!(placed.w, 88);
-        assert_eq!(placed.h, 52);
-        assert_eq!(placed.x, 1920 - (88 - geometry.past_work as i32));
-        assert_eq!(placed.y, 1040 - 52);
-        let hidpi = place(&PlaceInput {
-            scale: 1.5,
-            ..PlaceInput {
-                work_left: 0,
-                work_top: 0,
-                work_right: 1920,
-                work_bottom: 1040,
-                monitor_left: 0,
-                monitor_right: 1920,
-                monitor_bottom: 1080,
-                autohide: false,
-                canvas_w: geometry.canvas_w,
-                canvas_h: geometry.canvas_h,
-                past_work: geometry.past_work,
-                scale: 1.5,
-            }
-        });
-        assert_eq!(hidpi.w, 132);
-        assert_eq!(hidpi.h, 78);
+            anchor_x: geometry.anchor_x,
+            anchor_y: geometry.anchor_y,
+            inset_right: geometry.inset_right,
+            inset_bottom: geometry.inset_bottom,
+            scale,
+        };
+        let placed = place(&input(1.0));
+        assert_eq!(placed.w, 272);
+        assert_eq!(placed.h, 96);
+        assert_eq!(placed.x, 1920 - 16 - 260);
+        assert_eq!(placed.y, 1040 - 12 - 84);
+        let hidpi = place(&input(1.5));
+        assert_eq!(hidpi.w, 408);
+        assert_eq!(hidpi.h, 144);
+        assert_eq!(hidpi.x, 1920 - 24 - 390);
+        assert_eq!(hidpi.y, 1040 - 18 - 126);
     }
 
     #[test]
@@ -1004,6 +1067,10 @@ mod tests {
             canvas_w: 88.0,
             canvas_h: 52.0,
             past_work: 4.0,
+            anchor_x: 0.0,
+            anchor_y: 0.0,
+            inset_right: 0.0,
+            inset_bottom: 0.0,
             scale: 1.0,
         });
         assert_eq!(placed.y, 1080 - 48 - 52);
