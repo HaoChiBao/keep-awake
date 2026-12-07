@@ -1,4 +1,6 @@
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use windows::core::{w, PCWSTR};
@@ -7,33 +9,39 @@ use windows::Win32::Foundation::{
     ERROR_CLASS_ALREADY_EXISTS, FILETIME, HINSTANCE, HWND, LPARAM, LRESULT, SYSTEMTIME,
     WIN32_ERROR, WPARAM,
 };
+use windows::Win32::Globalization::{GetTimeFormatEx, TIME_NOSECONDS};
+use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Gdi::{
     GetSysColor, COLOR_GRAYTEXT, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_WINDOW,
     COLOR_WINDOWTEXT,
 };
-use windows::Win32::Globalization::{GetTimeFormatEx, TIME_NOSECONDS};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::RemoteDesktop::{
     WTSRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION,
 };
-use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, SetFocus, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_RETURN, VK_RIGHT,
-    VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+use windows::Win32::System::Threading::{
+    CreateWaitableTimerExW, SetWaitableTimer, WaitForSingleObject,
+    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS,
 };
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
 use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, GetSystemMetricsForDpi, SetProcessDpiAwarenessContext,
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, SetFocus, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_RETURN, VK_RIGHT,
+    VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetMessageW,
-    GetForegroundWindow, GetWindowLongPtrW, IsDialogMessageW, IsWindow, PostMessageW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW,
+    GetForegroundWindow, GetMessageW, GetWindowLongPtrW, IsDialogMessageW, IsWindow, PostMessageW,
     PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow,
-    SetWindowLongPtrW, CREATESTRUCTW, GWLP_USERDATA, MSG, SM_CXSMICON,
-    SPI_GETCLIENTAREAANIMATION, SPI_GETHIGHCONTRAST, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_CLOSE,
-    WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION,
-    WM_HOTKEY, WM_NCCREATE, WM_SETTINGCHANGE, WM_SYSCOLORCHANGE, WM_TIMER, WNDCLASSEXW,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+    SetWindowLongPtrW, CREATESTRUCTW, GWLP_USERDATA, MSG, SM_CXSMICON, SPI_GETCLIENTAREAANIMATION,
+    SPI_GETHIGHCONTRAST, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU,
+    WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_HOTKEY, WM_NCCREATE,
+    WM_SETTINGCHANGE, WM_SYSCOLORCHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_POPUP,
 };
 
 use crate::draw::{Frame, Renderer};
@@ -51,6 +59,7 @@ use crate::tray::{self, MenuModel, Tray, WM_TRAY};
 
 static READY: AtomicBool = AtomicBool::new(false);
 const TIMER_ANIM: usize = 1;
+const WM_ANIM_FRAME: u32 = 0x8000 + 9;
 const TIMER_MINUTE: usize = 2;
 const TIMER_EXPIRE: usize = 3;
 const TIMER_DWELL: usize = 4;
@@ -70,7 +79,7 @@ struct Session {
 struct Anim {
     origin: Values,
     timeline: Timeline,
-    started: Instant,
+    started_ms: f64,
     hide_at_end: bool,
     then_timer: bool,
     then_warn: bool,
@@ -79,7 +88,7 @@ struct Anim {
 struct PanelAnim {
     origin: Panel,
     timeline: panel::Timeline,
-    started: Instant,
+    started_ms: f64,
 }
 
 pub(crate) struct App {
@@ -108,6 +117,10 @@ pub(crate) struct App {
     renderer: Option<Renderer>,
     shut: bool,
     taskbar_created: u32,
+    qpc_freq: i64,
+    pace_stop: Arc<AtomicBool>,
+    pace_pending: Arc<AtomicBool>,
+    pace_thread: Option<JoinHandle<()>>,
 }
 
 pub fn run() -> Result<(), String> {
@@ -159,6 +172,10 @@ pub fn run() -> Result<(), String> {
         renderer: None,
         shut: false,
         taskbar_created: unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
+        qpc_freq: qpc_frequency(),
+        pace_stop: Arc::new(AtomicBool::new(true)),
+        pace_pending: Arc::new(AtomicBool::new(false)),
+        pace_thread: None,
     };
     let ptr = &mut app as *mut App;
     if let Err(err) = app.finish_setup(instance, ptr) {
@@ -289,16 +306,9 @@ impl App {
         let copied = self.settings;
         let first = !copied.setup_completed;
         let host = self as *mut App as *mut ();
-        let Ok(mut state) = setup::build(
-            instance,
-            &copied,
-            first,
-            startup,
-            host,
-            on_done,
-            small,
-            big,
-        ) else {
+        let Ok(mut state) =
+            setup::build(instance, &copied, first, startup, host, on_done, small, big)
+        else {
             return;
         };
         state.light = self.apps_light;
@@ -388,7 +398,13 @@ impl App {
                 }
             }
             values.pill_opacity = 0.0;
-            self.start_anim(values, scene::from_current(scene::reduced_on()), false, false, false);
+            self.start_anim(
+                values,
+                scene::from_current(scene::reduced_on()),
+                false,
+                false,
+                false,
+            );
         } else {
             self.start_anim(
                 origin,
@@ -452,28 +468,30 @@ impl App {
         self.anim = Some(Anim {
             origin,
             timeline,
-            started: Instant::now(),
+            started_ms: qpc_ms(self.qpc_freq),
             hide_at_end,
             then_timer,
             then_warn,
         });
-        self.arm(TIMER_ANIM, 16);
+        self.kill(TIMER_ANIM);
+        self.pace();
     }
 
     fn on_anim(&mut self) {
         let daybreak = self.step_daybreak();
         let panel_live = self.step_panel();
+        self.redraw();
         if !daybreak && !panel_live {
             self.kill(TIMER_ANIM);
+            self.pace_halt();
         }
-        self.redraw();
     }
 
     fn step_daybreak(&mut self) -> bool {
         let Some(anim) = self.anim.as_ref() else {
             return false;
         };
-        let elapsed = anim.started.elapsed().as_secs_f32() * 1000.0;
+        let elapsed = (qpc_ms(self.qpc_freq) - anim.started_ms) as f32;
         let duration = anim.timeline.duration_ms;
         let remaining = self.fraction().unwrap_or(1.0);
         if elapsed >= duration {
@@ -514,7 +532,7 @@ impl App {
         let Some(anim) = self.panel_anim.as_ref() else {
             return false;
         };
-        let elapsed = anim.started.elapsed().as_secs_f32() * 1000.0;
+        let elapsed = (qpc_ms(self.qpc_freq) - anim.started_ms) as f32;
         let duration = anim.timeline.duration;
         let origin = anim.origin;
         let tracks = anim.timeline.tracks.clone();
@@ -600,7 +618,7 @@ impl App {
 
     fn sample(&self) -> Values {
         if let Some(anim) = &self.anim {
-            let elapsed = anim.started.elapsed().as_secs_f32() * 1000.0;
+            let elapsed = (qpc_ms(self.qpc_freq) - anim.started_ms) as f32;
             play(
                 &anim.origin,
                 &anim.timeline,
@@ -638,7 +656,13 @@ impl App {
         if !visible {
             return;
         }
-        let monitor = overlay::primary();
+        let mut monitor = overlay::primary();
+        if let Some(overlay) = self.overlay.as_ref() {
+            let dpi = unsafe { GetDpiForWindow(overlay.hwnd()) };
+            if dpi >= 96 {
+                monitor.dpi = dpi as f32;
+            }
+        }
         let place = overlay::place_on(&monitor, &self.geometry);
         let hwnd = match self.overlay.as_ref() {
             Some(overlay) => overlay.hwnd(),
@@ -656,7 +680,11 @@ impl App {
         } else {
             format!("left · ends {}", clock_after(remaining))
         };
-        let label = if self.awake { Some(primary.clone()) } else { None };
+        let label = if self.awake {
+            Some(primary.clone())
+        } else {
+            None
+        };
         let text_dip = self
             .renderer
             .as_ref()
@@ -670,9 +698,9 @@ impl App {
             })
             .unwrap_or(24.0);
         let pill_w = panel::pill_width(text_dip);
+        self.hit.place(place.x, place.y, monitor.dpi / 96.0, pill_w);
         self.hit
-            .place(place.x, place.y, monitor.dpi / 96.0, pill_w);
-        self.hit.sync_motion(self.panel.reveal.max(self.values.expand), self.warned());
+            .sync_motion(self.panel.reveal.max(self.values.expand), self.warned());
         let frame = Frame {
             values: self.values,
             light: self.apps_light,
@@ -796,6 +824,24 @@ impl App {
         }
     }
 
+    fn pace(&mut self) {
+        if self.pace_thread.is_some() {
+            return;
+        }
+        self.pace_stop.store(false, Ordering::Release);
+        let stop = Arc::clone(&self.pace_stop);
+        let pending = Arc::clone(&self.pace_pending);
+        let hwnd = self.hwnd.0 as isize;
+        self.pace_thread = Some(std::thread::spawn(move || pace_loop(hwnd, stop, pending)));
+    }
+
+    fn pace_halt(&mut self) {
+        self.pace_stop.store(true, Ordering::Release);
+        if let Some(thread) = self.pace_thread.take() {
+            let _ = thread.join();
+        }
+    }
+
     fn arm(&self, id: usize, ms: u32) {
         let ms = ms.max(1);
         unsafe {
@@ -815,6 +861,7 @@ impl App {
         }
         self.shut = true;
         power::set_awake(false);
+        self.pace_halt();
         self.kill(TIMER_ANIM);
         self.kill(TIMER_MINUTE);
         self.kill(TIMER_EXPIRE);
@@ -878,7 +925,7 @@ impl App {
 
     fn start_panel(&mut self, timeline: panel::Timeline) {
         if let Some(anim) = self.panel_anim.as_mut() {
-            let fresh = anim.started.elapsed() < Duration::from_millis(20);
+            let fresh = qpc_ms(self.qpc_freq) - anim.started_ms < 20.0;
             let tint_only = timeline.tracks.iter().all(|track| {
                 matches!(track.slot, panel::Slot::Hover | panel::Slot::Press)
             });
@@ -891,16 +938,16 @@ impl App {
             if fresh && tint_only && shaping && !timeline.tracks.is_empty() {
                 anim.timeline.duration = anim.timeline.duration.max(timeline.duration);
                 anim.timeline.tracks.extend(timeline.tracks);
-                self.arm(TIMER_ANIM, 16);
                 return;
             }
         }
         self.panel_anim = Some(PanelAnim {
             origin: self.panel,
             timeline,
-            started: Instant::now(),
+            started_ms: qpc_ms(self.qpc_freq),
         });
-        self.arm(TIMER_ANIM, 16);
+        self.kill(TIMER_ANIM);
+        self.pace();
     }
 
     fn on_dwell(&mut self) {
@@ -1150,11 +1197,20 @@ fn clock_after(ms: u64) -> String {
         if SystemTimeToTzSpecificLocalTime(None, &utc, &mut local).is_err() {
             return String::new();
         }
-        let mut buf = [0u16; 32];
+        format_user_time(&local)
+    }
+}
+
+/// User-locale clock with no seconds. `LOCALE_NAME_USER_DEFAULT` is NULL, so a
+/// null locale is that call. The format string stays null so the locale's own
+/// short-time pattern supplies the AM/PM marker.
+pub(crate) fn format_user_time(local: &SYSTEMTIME) -> String {
+    let mut buf = [0u16; 32];
+    unsafe {
         let n = GetTimeFormatEx(
             PCWSTR::null(),
             TIME_NOSECONDS,
-            Some(std::ptr::from_ref(&local)),
+            Some(std::ptr::from_ref(local)),
             PCWSTR::null(),
             Some(&mut buf),
         );
@@ -1188,6 +1244,68 @@ unsafe fn on_done(host: *mut (), result: FormResult) {
     }
     let app = &mut *(host as *mut App);
     app.setup = None;
+}
+
+fn qpc_frequency() -> i64 {
+    let mut freq = 0i64;
+    unsafe {
+        let _ = QueryPerformanceFrequency(&mut freq);
+    }
+    if freq > 0 {
+        freq
+    } else {
+        1
+    }
+}
+
+fn qpc_ms(freq: i64) -> f64 {
+    let mut now = 0i64;
+    unsafe {
+        let _ = QueryPerformanceCounter(&mut now);
+    }
+    now as f64 * 1000.0 / freq as f64
+}
+
+fn pace_loop(hwnd: isize, stop: Arc<AtomicBool>, pending: Arc<AtomicBool>) {
+    let hwnd = HWND(hwnd as *mut core::ffi::c_void);
+    let timer = unsafe {
+        CreateWaitableTimerExW(
+            None,
+            None,
+            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+            TIMER_ALL_ACCESS.0,
+        )
+    };
+    let freq = qpc_frequency();
+    let mut previous = qpc_ms(freq);
+    while !stop.load(Ordering::Acquire) {
+        let synced = unsafe { DwmFlush() };
+        let now = qpc_ms(freq);
+        let elapsed = now - previous;
+        previous = now;
+        // A DwmFlush that returns immediately is not a vblank. Wait instead of spinning.
+        if synced.is_err() || elapsed < 2.0 {
+            let due = -80_000i64;
+            match &timer {
+                Ok(timer) => unsafe {
+                    let _ = SetWaitableTimer(*timer, &due, 0, None, None, false);
+                    let _ = WaitForSingleObject(*timer, 20);
+                },
+                Err(_) => std::thread::sleep(Duration::from_millis(8)),
+            }
+        }
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+        if pending
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            unsafe {
+                let _ = PostMessageW(hwnd, WM_ANIM_FRAME, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
 }
 
 fn icon_px(hwnd: HWND) -> i32 {
@@ -1354,6 +1472,11 @@ unsafe extern "system" fn msg_proc(
                 TIMER_DWELL => (*ptr).on_dwell(),
                 _ => {}
             }
+            LRESULT(0)
+        }
+        WM_ANIM_FRAME => {
+            (*ptr).pace_pending.store(false, Ordering::Release);
+            (*ptr).on_anim();
             LRESULT(0)
         }
         WM_WTSSESSION_CHANGE if wparam.0 == WTS_SESSION_LOCK => {

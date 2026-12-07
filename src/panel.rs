@@ -300,12 +300,14 @@ pub fn hit_control(x: f32, y: f32) -> Control {
 }
 
 pub fn label_room(pill: Rect, text_dip: f32) -> f32 {
-    let room = pill.w - pill.h;
-    let need = text_dip + GAP + 3.0;
-    if room < need {
+    // expand-draw.js: fade across (gap.iconText - capClear). A settled pill is
+    // sized so `extra` is at least that span, and the label is then fully on.
+    let cap_clear = 3.0;
+    let extra = (pill.w - pill.h) - (text_dip + GAP + cap_clear);
+    if extra <= 0.0 {
         0.0
     } else {
-        ((room - need) / 8.0).clamp(0.0, 1.0)
+        (extra / (GAP - cap_clear)).clamp(0.0, 1.0)
     }
 }
 
@@ -336,7 +338,13 @@ pub fn sample(origin: &Panel, tracks: &[Track], t_ms: f32) -> Panel {
         } else {
             (local / track.dur).clamp(0.0, 1.0)
         };
-        let eased = bezier(track.ease[0], track.ease[1], track.ease[2], track.ease[3], k);
+        let eased = bezier(
+            track.ease[0],
+            track.ease[1],
+            track.ease[2],
+            track.ease[3],
+            k,
+        );
         panel.set(track.slot, lerp(origin.get(track.slot), track.to, eased));
     }
     panel
@@ -366,8 +374,10 @@ fn scaled(distance: f32, reversal: bool, tracks: Vec<Track>) -> Timeline {
         .into_iter()
         .map(|t| {
             let ease = if reversal
-                && matches!(t.slot, Slot::OpenW | Slot::OpenH | Slot::Surface | Slot::Reveal)
-            {
+                && matches!(
+                    t.slot,
+                    Slot::OpenW | Slot::OpenH | Slot::Surface | Slot::Reveal
+                ) {
                 EASE_IN_OUT
             } else {
                 t.ease
@@ -390,6 +400,24 @@ fn scaled(distance: f32, reversal: bool, tracks: Vec<Track>) -> Timeline {
 
 fn moving(value: f32) -> bool {
     value > 0.001 && value < 0.999
+}
+
+fn reversing(origin: &Panel) -> bool {
+    moving(origin.open_w) || moving(origin.open_h) || moving(origin.reveal)
+}
+
+/// Settled rest, pill, and panel edges snap to device pixels. Moving edges do not.
+pub fn shape_settled(reveal: f32, open_w: f32, open_h: f32) -> bool {
+    !moving(reveal) && !moving(open_w) && !moving(open_h)
+}
+
+pub fn device_px(dip: f32, scale: f32, settled: bool) -> f32 {
+    let px = dip * scale;
+    if settled {
+        px.round()
+    } else {
+        px
+    }
 }
 
 pub fn reveal_in(origin: &Panel, reduced: bool) -> Timeline {
@@ -472,7 +500,7 @@ pub fn expand(origin: &Panel, reduced: bool) -> Timeline {
     }
     scaled(
         1.0 - origin.open_w,
-        moving(origin.open_w),
+        reversing(origin),
         vec![
             track(Slot::OpenW, 1.0, 0.0, 180.0, EASE_OUT),
             track(Slot::OpenH, 1.0, 0.0, 180.0, EASE_OUT),
@@ -502,7 +530,7 @@ pub fn collapse(origin: &Panel, to_pill: bool, reduced: bool) -> Timeline {
     }
     scaled(
         origin.open_w.max(origin.open_h),
-        moving(origin.open_w) || moving(origin.open_h),
+        reversing(origin),
         vec![
             track(Slot::Content, 0.0, 0.0, 60.0, EASE_OUT),
             track(Slot::OpenW, 0.0, 0.0, 140.0, EASE_OUT),
@@ -621,5 +649,99 @@ mod tests {
         };
         let gone = sample(&open, &collapse(&open, false, true).tracks, 80.0);
         assert!(gone.open_w < 0.01 && gone.ghost < 0.01 && gone.reveal < 0.01);
+    }
+
+    #[test]
+    fn expand_from_rest_eases_out_and_a_mid_reveal_reverses() {
+        let fresh = expand(&Panel::default(), false);
+        let open = fresh
+            .tracks
+            .iter()
+            .find(|track| track.slot == Slot::OpenW)
+            .unwrap();
+        assert_eq!(open.ease, EASE_OUT);
+        assert!((open.dur - 180.0).abs() < 0.01);
+        let mid = Panel {
+            reveal: 0.4,
+            ..Panel::default()
+        };
+        let reversing = expand(&mid, false);
+        let open = reversing
+            .tracks
+            .iter()
+            .find(|track| track.slot == Slot::OpenW)
+            .unwrap();
+        assert_eq!(open.ease, EASE_IN_OUT);
+        let hovered = Panel {
+            reveal: 1.0,
+            label: 1.0,
+            ..Panel::default()
+        };
+        let timeline = expand(&hovered, false);
+        let frame = sample(&hovered, &timeline.tracks, 40.0);
+        let shape = container(frame.reveal, 71.0, frame.open_w, frame.open_h);
+        assert!(shape.w > 71.0 && shape.w < PANEL_W);
+        assert!(!shape_settled(frame.reveal, frame.open_w, frame.open_h));
+        assert!((device_px(shape.x, 1.0, false) - shape.x).abs() < 1e-4);
+        assert!((device_px(shape.x, 1.5, true) - (shape.x * 1.5).round()).abs() < 1e-4);
+        let mut width = shape.w;
+        for t in [56.0, 72.0, 88.0] {
+            let next = sample(&hovered, &timeline.tracks, t);
+            let grown = container(next.reveal, 71.0, next.open_w, next.open_h).w;
+            assert!(grown > width + 0.25, "t={t} grew {width} -> {grown}");
+            width = grown;
+        }
+    }
+
+    #[test]
+    fn settled_pill_label_is_fully_revealed() {
+        let text = 26.1;
+        let pill = pill_rect(1.0, pill_width(text));
+        assert!((pill.w - 71.0).abs() < 0.01);
+        assert_eq!(label_room(pill, text), 1.0);
+        let tight = pill_rect(0.2, pill.w);
+        assert_eq!(label_room(tight, text), 0.0);
+    }
+
+    #[test]
+    fn expand_ease_matches_the_30ms_sizes() {
+        let origin = Panel {
+            reveal: 1.0,
+            label: 1.0,
+            pill_label: 1.0,
+            ..Panel::default()
+        };
+        let timeline = expand(&origin, false);
+        // Rounded targets from cubic-bezier(0.23, 1, 0.32, 1) over 180 ms,
+        // starting at the 71x28 pill. The continuous rect is checked underneath.
+        let expect = [
+            (30.0, 177.59, 54.50, 0.0, 0.034),
+            (60.0, 226.21, 66.58, 0.775, 0.0),
+            (90.0, 241.98, 70.50, 0.966, 0.0),
+            (120.0, 246.72, 71.68, 0.997, 0.0),
+            (150.0, 247.88, 71.97, 1.0, 0.0),
+            (180.0, 248.00, 72.00, 1.0, 0.0),
+        ];
+        for (t, width, height, content, pill_label) in expect {
+            let frame = sample(&origin, &timeline.tracks, t);
+            let shape = container(frame.reveal, 71.0, frame.open_w, frame.open_h);
+            assert!(
+                (shape.w - width).abs() < 0.08 && (shape.h - height).abs() < 0.08,
+                "t={t} size {:.2}x{:.2}, expected {width}x{height}",
+                shape.w,
+                shape.h
+            );
+            assert!(
+                (frame.content - content).abs() < 0.01,
+                "t={t} content {} expected {content}",
+                frame.content
+            );
+            assert!(
+                (frame.pill_label - pill_label).abs() < 0.01,
+                "t={t} pill_label {} expected {pill_label}",
+                frame.pill_label
+            );
+            assert!((frame.label - 1.0).abs() < 0.001);
+        }
     }
 }

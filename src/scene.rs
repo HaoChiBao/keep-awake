@@ -320,10 +320,6 @@ pub struct PlaceInput {
     pub canvas_w: f32,
     pub canvas_h: f32,
     pub past_work: f32,
-    pub anchor_x: f32,
-    pub anchor_y: f32,
-    pub inset_right: f32,
-    pub inset_bottom: f32,
     pub scale: f32,
 }
 
@@ -331,19 +327,13 @@ pub fn place(input: &PlaceInput) -> Placement {
     let scale = if input.scale > 0.0 { input.scale } else { 1.0 };
     let w = (input.canvas_w * scale).round() as i32;
     let h = (input.canvas_h * scale).round() as i32;
-    let (x, y_anchor) = if input.anchor_x > 0.0 {
-        let anchor_x = (input.anchor_x * scale).round() as i32;
-        let anchor_y = (input.anchor_y * scale).round() as i32;
-        let inset_r = (input.inset_right * scale).round() as i32;
-        let inset_b = (input.inset_bottom * scale).round() as i32;
-        (
-            input.work_right - inset_r - anchor_x,
-            input.work_bottom - inset_b - anchor_y,
-        )
-    } else {
-        let past = (input.past_work * scale).round() as i32;
-        (input.work_right - (w - past), input.work_bottom - h)
-    };
+    // Canvas formula, same for Daybreak and the expand window:
+    // origin_x = work.right - (canvas.w - canvasRightPastWorkDIP)
+    // origin_y = work.bottom - canvas.h
+    // The expand anchor then shares the Daybreak pill's bottom-right corner.
+    let past = (input.past_work * scale).round() as i32;
+    let x = input.work_right - (w - past);
+    let y = input.work_bottom - h;
     let bottom_delta = input.monitor_bottom - input.work_bottom;
     let side = input.work_left != input.monitor_left || input.work_right != input.monitor_right;
     let floor = if input.autohide && bottom_delta == 0 && !side {
@@ -353,7 +343,7 @@ pub fn place(input: &PlaceInput) -> Placement {
     };
     Placement {
         x,
-        y: y_anchor - floor,
+        y: y - floor,
         w: w.max(1),
         h: h.max(1),
     }
@@ -484,6 +474,17 @@ pub fn shipped() -> Result<Geometry, String> {
     geometry.anchor_y = expand.anchor.y;
     geometry.inset_right = expand.placement.pill_inset_right;
     geometry.inset_bottom = expand.placement.pill_inset_bottom;
+    geometry.past_work = expand.placement.canvas_right_past_work;
+    let corner_x = geometry.pill.right_edge + geometry.offset_x;
+    let corner_y = geometry.pill.top + geometry.pill.height + geometry.offset_y;
+    if (corner_x - geometry.anchor_x).abs() > 0.01
+        || (corner_y - geometry.anchor_y).abs() > 0.01
+        || geometry.inset_right <= 0.0
+        || geometry.inset_bottom <= 0.0
+        || geometry.past_work < 0.0
+    {
+        return Err("expand anchor does not sit on the Daybreak pill corner".into());
+    }
     Ok(geometry)
 }
 
@@ -766,6 +767,8 @@ struct ExpandPlacement {
     pill_inset_right: f32,
     #[serde(rename = "pillInsetBottomDIP")]
     pill_inset_bottom: f32,
+    #[serde(rename = "canvasRightPastWorkDIP")]
+    canvas_right_past_work: f32,
 }
 
 #[derive(Deserialize)]
@@ -1035,22 +1038,40 @@ mod tests {
             canvas_w: geometry.canvas_w,
             canvas_h: geometry.canvas_h,
             past_work: geometry.past_work,
-            anchor_x: geometry.anchor_x,
-            anchor_y: geometry.anchor_y,
-            inset_right: geometry.inset_right,
-            inset_bottom: geometry.inset_bottom,
             scale,
         };
         let placed = place(&input(1.0));
         assert_eq!(placed.w, 272);
         assert_eq!(placed.h, 96);
-        assert_eq!(placed.x, 1920 - 16 - 260);
-        assert_eq!(placed.y, 1040 - 12 - 84);
+        assert_eq!(placed.x, 1920 - (272 - 4));
+        assert_eq!(placed.y, 1040 - 96);
+        assert_eq!(placed.x + geometry.anchor_x as i32, 1920 - 8);
+        assert_eq!(placed.y + geometry.anchor_y as i32, 1040 - 12);
+        let daybreak = place(&PlaceInput {
+            work_left: 0,
+            work_top: 0,
+            work_right: 1920,
+            work_bottom: 1040,
+            monitor_left: 0,
+            monitor_right: 1920,
+            monitor_bottom: 1080,
+            autohide: false,
+            canvas_w: 88.0,
+            canvas_h: 52.0,
+            past_work: 4.0,
+            scale: 1.0,
+        });
+        assert_eq!(placed.x + geometry.anchor_x as i32, daybreak.x + 76);
+        assert_eq!(placed.y + geometry.anchor_y as i32, daybreak.y + 40);
         let hidpi = place(&input(1.5));
         assert_eq!(hidpi.w, 408);
         assert_eq!(hidpi.h, 144);
-        assert_eq!(hidpi.x, 1920 - 24 - 390);
-        assert_eq!(hidpi.y, 1040 - 18 - 126);
+        assert_eq!(hidpi.x, 1920 - (408 - 6));
+        assert_eq!(hidpi.y, 1040 - 144);
+        let anchor_x = hidpi.x + (geometry.anchor_x * 1.5).round() as i32;
+        let anchor_y = hidpi.y + (geometry.anchor_y * 1.5).round() as i32;
+        assert_eq!(1920 - anchor_x, 12);
+        assert_eq!(1040 - anchor_y, 18);
     }
 
     #[test]
@@ -1067,10 +1088,6 @@ mod tests {
             canvas_w: 88.0,
             canvas_h: 52.0,
             past_work: 4.0,
-            anchor_x: 0.0,
-            anchor_y: 0.0,
-            inset_right: 0.0,
-            inset_bottom: 0.0,
             scale: 1.0,
         });
         assert_eq!(placed.y, 1080 - 48 - 52);

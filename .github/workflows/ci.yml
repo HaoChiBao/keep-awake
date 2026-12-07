@@ -27,3 +27,16 @@ jobs:
           name: stim-awake
           path: target/release/stim-awake.exe
           if-no-files-found: error
+
+  snapshot:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Render overlay PNGs
+        run: cargo test --release snapshot_pngs -- --ignored --nocapture
+      - uses: actions/upload-artifact@v4
+        with:
+          name: overlay-png
+          path: target/overlay-snapshots/
+          if-no-files-found: error
