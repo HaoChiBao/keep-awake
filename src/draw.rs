@@ -26,7 +26,8 @@ use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteFontCollection, IDWriteTextFormat,
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_FEATURE, DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT,
-    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
+    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+    DWRITE_TEXT_ALIGNMENT_CENTER,
     DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -330,15 +331,18 @@ fn paint_frame(
         ));
     }
     if !frame.high_contrast {
-        if let Some(bitmap) = shadow_bitmap(
-            target, x0, y0, x1, y1, frame.px_w, frame.px_h, scale, theme, opacity,
+        if let Some((bitmap, dest)) = shadow_bitmap(
+            target,
+            x0,
+            y0,
+            x1,
+            y1,
+            (y1 - y0) * 0.5,
+            frame.px_w,
+            frame.px_h,
+            scale,
+            theme,
         )? {
-            let dest = D2D_RECT_F {
-                left: 0.0,
-                top: 0.0,
-                right: frame.px_w as f32,
-                bottom: frame.px_h as f32,
-            };
             unsafe {
                 target.DrawBitmap(
                     &bitmap,
@@ -491,16 +495,11 @@ fn paint_expand(
     let y0 = snap(shape.y, scale);
     let x1 = snap(shape.x + shape.w, scale);
     let y1 = snap(shape.y + shape.h, scale);
+    let radius = snap(shape.r, scale);
     if !frame.high_contrast {
-        if let Some(bitmap) = shadow_bitmap(
-            target, x0, y0, x1, y1, frame.px_w, frame.px_h, scale, theme, opacity,
+        if let Some((bitmap, dest)) = shadow_bitmap(
+            target, x0, y0, x1, y1, radius, frame.px_w, frame.px_h, scale, theme,
         )? {
-            let dest = D2D_RECT_F {
-                left: 0.0,
-                top: 0.0,
-                right: frame.px_w as f32,
-                bottom: frame.px_h as f32,
-            };
             unsafe {
                 target.DrawBitmap(
                     &bitmap,
@@ -512,7 +511,6 @@ fn paint_expand(
             }
         }
     }
-    let radius = snap(shape.r, scale);
     fill_round(target, x0, y0, x1, y1, radius, fill_color, opacity.max(panel.surface))?;
     stroke_round(target, x0, y0, x1, y1, radius, line_color, opacity, scale, frame.high_contrast)?;
     if panel.ghost > 0.001 && panel.open_w < 0.999 {
@@ -870,13 +868,11 @@ fn place_text(
     leading: bool,
 ) -> Result<()> {
     let format = text_format(write, "Segoe UI Variable Text", weight, size_dip * scale)?;
+    // The origin below is already the glyph top-left. Centering inside the
+    // layout box as well slides the label by half that box.
     unsafe {
-        format.SetTextAlignment(if leading {
-            DWRITE_TEXT_ALIGNMENT_LEADING
-        } else {
-            DWRITE_TEXT_ALIGNMENT_CENTER
-        })?;
-        format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+        format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
+        format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)?;
     }
     let chars = wide(text);
     let body = &chars[..chars.len().saturating_sub(1)];
@@ -1234,38 +1230,70 @@ fn shadow_bitmap(
     y0: f32,
     x1: f32,
     y1: f32,
+    radius: f32,
     px_w: i32,
     px_h: i32,
     scale: f32,
     theme: &crate::scene::Theme,
-    _opacity: f32,
-) -> Result<Option<windows::Win32::Graphics::Direct2D::ID2D1Bitmap>> {
-    if px_w <= 0 || px_h <= 0 || theme.shadows.is_empty() {
+) -> Result<Option<(windows::Win32::Graphics::Direct2D::ID2D1Bitmap, D2D_RECT_F)>> {
+    if px_w <= 0 || px_h <= 0 || theme.shadows.is_empty() || x1 <= x0 || y1 <= y0 {
         return Ok(None);
     }
-    let w = px_w as usize;
-    let h = px_h as usize;
-    let mut mask = vec![0.0f32; w * h];
-    for y in 0..h {
-        for x in 0..w {
-            mask[y * w + x] = capsule_alpha(x as f32 + 0.5, y as f32 + 0.5, x0, y0, x1, y1);
+    let radius = radius
+        .min((x1 - x0) * 0.5)
+        .min((y1 - y0) * 0.5)
+        .max(0.0);
+    let max_std = theme
+        .shadows
+        .iter()
+        .map(|shadow| shadow.std_dev * scale)
+        .fold(0.0, f32::max);
+    let max_dy = theme
+        .shadows
+        .iter()
+        .map(|shadow| (shadow.dy * scale).abs())
+        .fold(0.0, f32::max);
+    let pad = (max_std * 3.0 + max_dy).ceil() as i32 + 2;
+    let left = (x0.floor() as i32 - pad).max(0);
+    let top = (y0.floor() as i32 - pad).max(0);
+    let right = (x1.ceil() as i32 + pad).min(px_w);
+    let bottom = (y1.ceil() as i32 + pad).min(px_h);
+    if right <= left || bottom <= top {
+        return Ok(None);
+    }
+    let bw = (right - left) as usize;
+    let bh = (bottom - top) as usize;
+    // A full-canvas gaussian of this overlay missed the 16 ms frame, so the
+    // expand stepped. The shadow is soft: large frames are half resolution
+    // and a stack of box blurs stands in for the gaussian.
+    let step = if bw * bh > 96 * 64 { 2 } else { 1 };
+    let sw = bw.div_ceil(step);
+    let sh = bh.div_ceil(step);
+    let step_f = step as f32;
+    let mut mask = vec![0.0f32; sw * sh];
+    for y in 0..sh {
+        for x in 0..sw {
+            let px = left as f32 + x as f32 * step_f + step_f * 0.5;
+            let py = top as f32 + y as f32 * step_f + step_f * 0.5;
+            mask[y * sw + x] = round_rect_alpha(px, py, x0, y0, x1, y1, radius);
         }
     }
-    let mut image = vec![0u8; w * h * 4];
+    let mut image = vec![0u8; sw * sh * 4];
     for shadow in &theme.shadows {
-        let blurred = blur(&mask, w, h, shadow.std_dev * scale);
-        let dy = (shadow.dy * scale).round() as i32;
-        for y in 0..h {
+        let std = shadow.std_dev * scale / step_f;
+        let blurred = fast_blur(&mask, sw, sh, std);
+        let dy = (shadow.dy * scale / step_f).round() as i32;
+        for y in 0..sh {
             let sy = y as i32 - dy;
-            if sy < 0 || sy >= h as i32 {
+            if sy < 0 || sy >= sh as i32 {
                 continue;
             }
-            for x in 0..w {
-                let a = blurred[sy as usize * w + x] * shadow.color.a;
-                if a <= 0.0 {
+            for x in 0..sw {
+                let a = blurred[sy as usize * sw + x] * shadow.color.a;
+                if a <= 0.004 {
                     continue;
                 }
-                let i = (y * w + x) * 4;
+                let i = (y * sw + x) * 4;
                 blend_premul(&mut image[i..i + 4], shadow.color, a);
             }
         }
@@ -1281,15 +1309,21 @@ fn shadow_bitmap(
     let bitmap = unsafe {
         target.CreateBitmap(
             D2D_SIZE_U {
-                width: px_w as u32,
-                height: px_h as u32,
+                width: sw as u32,
+                height: sh as u32,
             },
             Some(image.as_ptr().cast()),
-            (w * 4) as u32,
+            (sw * 4) as u32,
             &props,
         )?
     };
-    Ok(Some(bitmap))
+    let dest = D2D_RECT_F {
+        left: left as f32,
+        top: top as f32,
+        right: (left as f32 + sw as f32 * step_f).min(px_w as f32),
+        bottom: (top as f32 + sh as f32 * step_f).min(px_h as f32),
+    };
+    Ok(Some((bitmap, dest)))
 }
 
 fn blend_premul(pixel: &mut [u8], color: Color, alpha: f32) {
@@ -1307,58 +1341,110 @@ fn blend_premul(pixel: &mut [u8], color: Color, alpha: f32) {
     }
 }
 
-fn capsule_alpha(x: f32, y: f32, left: f32, top: f32, right: f32, bottom: f32) -> f32 {
-    let height = (bottom - top).max(1.0);
-    let radius = height * 0.5;
-    let cy = (top + bottom) * 0.5;
-    let ax = left + radius;
-    let bx = (right - radius).max(ax);
-    let px = x.clamp(ax, bx);
+fn round_rect_alpha(x: f32, y: f32, left: f32, top: f32, right: f32, bottom: f32, radius: f32) -> f32 {
+    let rx = radius.min((right - left) * 0.5).min((bottom - top) * 0.5).max(0.0);
+    let px = x.clamp(left + rx, (right - rx).max(left + rx));
+    let py = y.clamp(top + rx, (bottom - rx).max(top + rx));
     let dx = x - px;
-    let dy = y - cy;
-    let dist = (dx * dx + dy * dy).sqrt() - radius;
+    let dy = y - py;
+    let dist = (dx * dx + dy * dy).sqrt() - rx;
     (0.5 - dist).clamp(0.0, 1.0)
 }
 
-fn blur(src: &[f32], w: usize, h: usize, std: f32) -> Vec<f32> {
-    if std < 0.35 {
+fn fast_blur(src: &[f32], w: usize, h: usize, std: f32) -> Vec<f32> {
+    if w == 0 || h == 0 || std < 0.35 {
         return src.to_vec();
     }
-    let radius = (std * 3.0).ceil() as i32;
-    let mut kernel = Vec::new();
-    let mut sum = 0.0;
-    for i in -radius..=radius {
-        let x = i as f32 / std;
-        let v = (-0.5 * x * x).exp();
-        kernel.push(v);
-        sum += v;
+    let mut current = src.to_vec();
+    let mut scratch = vec![0.0f32; w * h];
+    for width in box_widths(std) {
+        let radius = (width / 2) as i32;
+        if radius == 0 {
+            continue;
+        }
+        box_blur_h(&current, &mut scratch, w, h, radius);
+        box_blur_v(&scratch, &mut current, w, h, radius);
     }
-    for value in &mut kernel {
-        *value /= sum;
+    current
+}
+
+fn box_widths(std: f32) -> [usize; 3] {
+    let n = 3.0_f32;
+    let variance = std * std;
+    let w_ideal = (12.0 * variance / n + 1.0).sqrt();
+    let mut wl = w_ideal.floor() as i32;
+    if wl % 2 == 0 {
+        wl -= 1;
     }
-    let mut tmp = vec![0.0f32; w * h];
-    for y in 0..h {
-        for x in 0..w {
-            let mut acc = 0.0;
-            for (k, weight) in kernel.iter().enumerate() {
-                let sx = (x as i32 + k as i32 - radius).clamp(0, w as i32 - 1) as usize;
-                acc += src[y * w + sx] * weight;
-            }
-            tmp[y * w + x] = acc;
+    wl = wl.max(1);
+    let wu = wl + 2;
+    let m_ideal = (12.0 * variance - n * (wl * wl) as f32 - 4.0 * n * wl as f32 - 3.0 * n)
+        / (-4.0 * wl as f32 - 4.0);
+    let m = m_ideal.round().clamp(0.0, 3.0) as i32;
+    let mut widths = [wl as usize; 3];
+    for (i, width) in widths.iter_mut().enumerate() {
+        if i as i32 >= m {
+            *width = wu as usize;
         }
     }
-    let mut out = vec![0.0f32; w * h];
+    widths
+}
+
+fn box_blur_h(src: &[f32], dst: &mut [f32], w: usize, h: usize, radius: i32) {
+    let r = radius.max(0) as usize;
+    let span = (r * 2 + 1) as f32;
+    let mut prefix = vec![0.0f32; w + 1];
     for y in 0..h {
+        let row = y * w;
+        prefix[0] = 0.0;
         for x in 0..w {
-            let mut acc = 0.0;
-            for (k, weight) in kernel.iter().enumerate() {
-                let sy = (y as i32 + k as i32 - radius).clamp(0, h as i32 - 1) as usize;
-                acc += tmp[sy * w + x] * weight;
+            prefix[x + 1] = prefix[x] + src[row + x];
+        }
+        let edge_l = src[row];
+        let edge_r = src[row + w - 1];
+        for x in 0..w {
+            let a = x as i32 - r as i32;
+            let b = x as i32 + r as i32;
+            let left = a.max(0) as usize;
+            let right = b.min(w as i32 - 1) as usize;
+            let mut sum = prefix[right + 1] - prefix[left];
+            if a < 0 {
+                sum += edge_l * (-a) as f32;
             }
-            out[y * w + x] = acc;
+            if b >= w as i32 {
+                sum += edge_r * (b - (w as i32 - 1)) as f32;
+            }
+            dst[row + x] = sum / span;
         }
     }
-    out
+}
+
+fn box_blur_v(src: &[f32], dst: &mut [f32], w: usize, h: usize, radius: i32) {
+    let r = radius.max(0) as usize;
+    let span = (r * 2 + 1) as f32;
+    let mut prefix = vec![0.0f32; h + 1];
+    for x in 0..w {
+        prefix[0] = 0.0;
+        for y in 0..h {
+            prefix[y + 1] = prefix[y] + src[y * w + x];
+        }
+        let edge_t = src[x];
+        let edge_b = src[(h - 1) * w + x];
+        for y in 0..h {
+            let a = y as i32 - r as i32;
+            let b = y as i32 + r as i32;
+            let top = a.max(0) as usize;
+            let bot = b.min(h as i32 - 1) as usize;
+            let mut sum = prefix[bot + 1] - prefix[top];
+            if a < 0 {
+                sum += edge_t * (-a) as f32;
+            }
+            if b >= h as i32 {
+                sum += edge_b * (b - (h as i32 - 1)) as f32;
+            }
+            dst[y * w + x] = sum / span;
+        }
+    }
 }
 
 fn semicircle(
@@ -1560,4 +1646,36 @@ fn polar(cx: f32, cy: f32, radius: f32, deg: f32) -> D2D_POINT_2F {
 #[allow(dead_code)]
 fn _font_fallback_name() -> windows::core::PCWSTR {
     w!("Segoe UI")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fast_blur;
+
+    #[test]
+    fn box_blur_preserves_a_flat_field() {
+        let src = vec![0.4f32; 40 * 24];
+        let out = fast_blur(&src, 40, 24, 4.0);
+        assert_eq!(out.len(), src.len());
+        for value in out {
+            assert!((value - 0.4).abs() < 0.002, "{value}");
+        }
+    }
+
+    #[test]
+    fn expand_shadow_blur_fits_a_frame() {
+        // Half-resolution panel at 150% DPI, two shadows, thirty frames.
+        let (w, h) = (204, 72);
+        let mask = vec![1.0f32; w * h];
+        let start = std::time::Instant::now();
+        for _ in 0..30 {
+            let _ = fast_blur(&mask, w, h, 3.0);
+            let _ = fast_blur(&mask, w, h, 0.75);
+        }
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed.as_millis() < 250,
+            "shadow blur took {elapsed:?} for 30 frames"
+        );
+    }
 }
